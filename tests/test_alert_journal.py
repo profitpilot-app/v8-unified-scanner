@@ -41,3 +41,20 @@ def test_data_denial_names_provider_step_without_secret():
     with pytest.raises(ProviderPreflightError) as error:
         asyncio.run(run())
     assert str(error.value) == "Scanner provider preflight sip_snapshot: HTTP 403"
+
+
+def test_persistent_delivery_repeats_until_acknowledged(tmp_path):
+    journal = AlertJournal(tmp_path / "alerts.db")
+    first = datetime.fromisoformat("2026-12-17T06:48:00-06:00").timestamp()
+    row = {"ticker": "XPON", "state": "PRECURSOR", "score": 52,
+           "timestamp": first, "alert_id": "2026-12-17:XPON"}
+    due = journal.due_deliveries([row], first)
+    assert due[0]["delivery_number"] == 1 and due[0]["escalation"] == 0
+    journal.mark_delivery(row["alert_id"], first, True, "HTTP 200")
+    assert journal.due_deliveries([row], first + 299) == []
+    due = journal.due_deliveries([row], first + 300)
+    assert due[0]["delivery_number"] == 2 and due[0]["escalation"] == 1
+    assert journal.acknowledge(row["alert_id"], first + 301)
+    assert journal.due_deliveries([row], first + 900) == []
+    assert journal.delivery_status(row["alert_id"])["acknowledged"] is True
+

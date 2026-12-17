@@ -30,7 +30,8 @@ audit = AlertAudit()
 alert_journal = AlertJournal(env_value("ALERT_EVENT_DB", "discovery_events.db"))
 discovered = {}
 discovery = {"enabled": False, "status": "disabled", "last_snapshot": None,
-             "universe_rows": 0, "news_errors": 0}
+             "universe_rows": 0, "news_errors": 0,
+             "delivery": "not_configured"}
 
 
 def credentials():
@@ -40,26 +41,71 @@ def credentials():
 async def discovery_loop(key, provider=None):
     async with httpx.AsyncClient(timeout=12, trust_env=False) as client:
         while True:
-            if not session(time.time()):
-                discovered.clear()
-                discovery.update(status="outside_scan_hours", universe_rows=0, news_errors=0)
-                await asyncio.sleep(15)
-                continue
             try:
+                observed = time.time()
                 rows, count, news_errors = await scan(client, key, provider=provider)
+                alertable = [row for row in rows.values() if row["state"] in ALERTABLE]
                 await asyncio.to_thread(alert_journal.record,
-                                        [row for row in rows.values() if row["state"] in ALERTABLE],
-                                        time.time())
+                                        alertable, observed)
+                delivery = await deliver_alerts(client, alertable, observed)
                 discovered.clear()
                 discovered.update(rows)
                 discovery.update(status="live" if not news_errors else "news_degraded",
-                                 last_snapshot=time.time(), universe_rows=count, news_errors=news_errors)
+                                 last_snapshot=time.time(), universe_rows=count,
+                                 news_errors=news_errors, delivery=delivery)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 discovered.clear()
                 discovery.update(status=f"unavailable:{type(exc).__name__}", universe_rows=0, news_errors=0)
+            # Provider-wide Alpaca sweeps restart no later than 60 seconds
+            # after completion; Massive retains its faster 15-second cadence.
             await asyncio.sleep(15 if provider is None else 60)
+
+
+async def deliver_alerts(client, rows, now):
+    """Server-side persistent webhook: initial alert + 3 escalations."""
+    webhook = env_value("SCANNER_WEBHOOK_URL")
+    if not webhook:
+        return "not_configured"
+    repeat = int(env_value("SCANNER_ALERT_REPEAT_SECONDS", "300"))
+    max_sends = int(env_value("SCANNER_ALERT_MAX_SENDS", "4"))
+    due = await asyncio.to_thread(alert_journal.due_deliveries,
+                                  rows, now, repeat, max_sends)
+    delivered = 0
+    for item in due:
+        signal = item["signal"]
+        payload = {
+            "alert_id": item["alert_id"],
+            "delivery_number": item["delivery_number"],
+            "escalation": item["escalation"],
+            "ticker": signal.get("ticker"),
+            "price": signal.get("price"),
+            "day_change_pct": signal.get("day_change_pct"),
+            "state": signal.get("state"),
+            "catalyst": signal.get("catalyst"),
+            "spread_pct": signal.get("spread_pct"),
+            "confirmation_trigger": signal.get("confirmation_trigger"),
+            "invalidation": signal.get("invalidation"),
+            "affordability": signal.get("affordability"),
+            "entry_status": signal.get("entry_status"),
+            "note": "Alerts only; no trade was placed.",
+        }
+        ok, detail = False, "not attempted"
+        for attempt in range(1, 4):
+            try:
+                response = await client.post(webhook, json=payload, timeout=10)
+                response.raise_for_status()
+                ok, detail = True, f"HTTP {response.status_code} attempt {attempt}"
+                break
+            except Exception as exc:
+                detail = type(exc).__name__
+                if attempt < 3:
+                    await asyncio.sleep(attempt)
+        await asyncio.to_thread(alert_journal.mark_delivery,
+                                item["alert_id"], now, ok, detail)
+        delivered += int(ok)
+    return f"configured:{delivered}/{len(due)}_due_delivered"
 
 
 @asynccontextmanager
@@ -97,7 +143,7 @@ async def lifespan(app):
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-app = FastAPI(title="Unified Early-Mover Scanner", version="9.2.0", lifespan=lifespan)
+app = FastAPI(title="Unified Early-Mover Scanner", version="10.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -143,7 +189,7 @@ class Tick(BaseModel):
 
 @app.get("/")
 def root():
-    return {"name": "Unified Early-Mover Scanner", "version": "9.2.0", "feed": {"coverage": "market_wide", "mode": discovery["status"]}, "discovery": discovery, "signals": len(signals()), "execution": "alerts_only_no_trading"}
+    return {"name": "Unified Early-Mover Scanner", "version": "10.0.0", "feed": {"coverage": "market_wide", "mode": discovery["status"]}, "discovery": discovery, "signals": len(signals()), "execution": "alerts_only_no_trading"}
 
 
 @app.get("/health")
@@ -154,11 +200,14 @@ def health():
 @app.get("/config")
 def config():
     return {
-        "version": "9.2.0",
+        "version": "10.0.0",
         "symbols": [],
         "coverage": "U.S. market-wide discovery only; no fixed ticker list",
         "discovery": discovery,
-        "alert_delivery": "dashboard polling and browser notifications while the page is open",
+        "alert_delivery": "dashboard polling plus optional persistent server webhook with acknowledgment",
+        "polling": "continuous: 60 seconds Alpaca, 15 seconds Massive",
+        "catalyst_lookback_hours": 24,
+        "account_budget_context": float(env_value("SCANNER_ACCOUNT_BUDGET", "20.52")),
         "trade_execution": False,
     }
 
@@ -196,6 +245,17 @@ def alert_events(after: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=5
     return alert_journal.read(after, limit, time.time())
 
 
+@app.post("/ack/{alert_id}")
+def acknowledge_alert(alert_id: str):
+    ok = alert_journal.acknowledge(alert_id, time.time())
+    return {"alert_id": alert_id, "acknowledged": ok}
+
+
+@app.get("/delivery/{alert_id}")
+def delivery_status(alert_id: str):
+    return alert_journal.delivery_status(alert_id)
+
+
 @app.get("/audit/{ticker}")
 def audit_history(ticker: str):
     return {"ticker": ticker.upper(), "alerts": audit.history(ticker)}
@@ -231,3 +291,4 @@ def self_test():
         "jagx_benchmark": jagx,
         "feed_config": dict(discovery),
     }
+

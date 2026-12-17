@@ -1,6 +1,7 @@
 """Market-wide discovery lane for the existing alerts-only API."""
 import asyncio
 import math
+import os
 import re
 import time
 from datetime import datetime
@@ -10,14 +11,16 @@ CT = ZoneInfo("America/Chicago")
 MARKET = "https://api.massive.com"
 SNAPSHOTS = "/v2/snapshot/locale/us/markets/stocks/tickers"
 NEWS = "/v2/reference/news"
-MAX_AGE = 120
+MAX_AGE = 180
 MIN_DOLLARS = 25_000
 MIN_MINUTE_DOLLARS = 1_000
 MAX_SPREAD = 5
-LOOKBACK = 18 * 3600
+LOOKBACK = 24 * 3600
+BUDGET = float(os.getenv("SCANNER_ACCOUNT_BUDGET", "20.52"))
 POSITIVE = re.compile(r"\b(acquir(?:e|es|ing)|acquisition|merger|earnings|financial results|"
                       r"contract|supply agreement|fda approval|phase [23]|raises guidance|"
-                      r"definitive agreement|licens(?:e|ing) agreement)\b", re.I)
+                      r"definitive agreement|licens(?:e|ing) agreement|patent(?: issued| granted)?|"
+                      r"regulatory approval|fee waiver)\b", re.I)
 RISK = re.compile(r"\b(offering|dilution|reverse split|delisting|chapter 11|at.the.market|"
                   r"warrant exercise|convertible notes?)\b", re.I)
 
@@ -40,8 +43,9 @@ def fresh(ts, now):
 
 
 def session(now):
-    t = datetime.fromtimestamp(now, CT)
-    return t.weekday() < 5 and 240 <= t.hour * 60 + t.minute < 900
+    # Catalyst publication and overnight trading do not obey the old
+    # 4:00 AM-3:00 PM CT window. Freshness checks still prevent stale rows.
+    return True
 
 
 def candidate(row, now):
@@ -70,6 +74,9 @@ def candidate(row, now):
         "ticker": symbol.upper(), "price": price, "day_change_pct": move,
         "daily_volume_usd": round(dollars), "minute_volume_usd": round(minute_dollars),
         "spread_pct": round(spread, 3) if spread is not None else None,
+        "bid": bid or None, "ask": ask or None,
+        "session_high": num(day.get("h")) or None,
+        "session_low": num(day.get("l")) or None,
         "timestamp": ts, "score": 0, "source": "market_discovery",
         "minute_fresh": fresh(minute_ts, now),
     }
@@ -108,7 +115,22 @@ def classify(row, articles, now):
     elif "catalyst" in row:
         state, reason = "PRECURSOR", "MARKET_DISCOVERY_WATCH"
         row["score"] = min(60, 40 + int(gain))
-    row.update(state=state, reason=reason, watch_only=True,
+    reference = row.get("ask") or row.get("price") or 0
+    shares = int(BUDGET // reference) if reference > 0 and BUDGET > 0 else 0
+    qualified = state == "PRECURSOR"
+    row.update(
+        affordability={"budget": BUDGET, "whole_shares": shares,
+                       "status": "AFFORDABLE" if shares else "UNAFFORDABLE"},
+        entry_status=("ACTIONABLE ALERT — CONFIRMATION REQUIRED" if qualified and shares else
+                      "QUALITY SIGNAL / UNAFFORDABLE" if qualified else
+                      "WATCH ONLY / NO ENTRY"),
+        confirmation_trigger=(
+            f'Hold above ${reference:.4g} for two consecutive scans with spread <= {MAX_SPREAD:.1f}%'
+            if qualified and reference > 0 else
+            "No entry trigger until catalyst, price, liquidity and spread qualify"
+        ),
+        invalidation=(f"Spread above {MAX_SPREAD:.1f}% or two-scan price hold fails"),
+        state=state, reason=reason, watch_only=True,
                alert_id=f'{datetime.fromtimestamp(now, CT).date()}:{row["ticker"]}')
     return row
 
@@ -123,12 +145,18 @@ async def fetch(client, key, path, **params):
 
 
 async def scan(client, key, now=None, provider=None):
+    now = now if now is not None else time.time()
+    market_news_error = 0
+    if provider and hasattr(provider, "market_news"):
+        try:
+            await provider.market_news(client, now)
+        except Exception:
+            market_news_error = 1
     if provider:
         snapshots = await provider.snapshots(client)
     else:
         data = await fetch(client, key, SNAPSHOTS, include_otc="false")
         snapshots = data.get("tickers")
-    now = now if now is not None else time.time()
     if not isinstance(snapshots, list) or not snapshots:
         raise ValueError("empty market snapshot")
     ranked = sorted((c for r in snapshots if (c := candidate(r, now))),
@@ -142,7 +170,10 @@ async def scan(client, key, now=None, provider=None):
     async def enrich(row):
         async with sem:
             if provider:
-                enriched[row["ticker"]] = await provider.news(client, row["ticker"])
+                cached = (provider.cached_news(row["ticker"], now)
+                          if hasattr(provider, "cached_news") else [])
+                live = await provider.news(client, row["ticker"])
+                enriched[row["ticker"]] = cached + [n for n in live if n not in cached]
             else:
                 payload = await fetch(client, key, NEWS, ticker=row["ticker"], limit=12,
                                       order="desc", sort="published_utc")
@@ -150,7 +181,7 @@ async def scan(client, key, now=None, provider=None):
     outcomes = await asyncio.gather(*(enrich(c) for c in eligible[:12]), return_exceptions=True)
     return ({c["ticker"]: classify(c, enriched.get(c["ticker"], []), now)
              for c in ranked[:60] + eligible[:12]}, len(snapshots),
-            sum(isinstance(o, Exception) for o in outcomes))
+            market_news_error + sum(isinstance(o, Exception) for o in outcomes))
 
 
 def rank_rows(discoveries, now, alertable):
@@ -184,6 +215,7 @@ class AlpacaDiscovery:
         self.allow_asset_fallback = allow_asset_fallback
         self.tickers = []
         self.refresh_at = 0
+        self.news_cache = {}
 
     async def get(self, client, url, **params):
         response = await client.get(url, headers=self.headers, params=params)
@@ -255,3 +287,33 @@ class AlpacaDiscovery:
                               symbols=ticker, limit=12, sort="desc")
         return [{"title": n.get("headline"), "article_url": n.get("url"),
                  "published_utc": n.get("created_at")} for n in data.get("news", [])]
+
+    async def market_news(self, client, now):
+        """Cache the latest market-wide headlines before a ticker moves."""
+        data = await self.get(client, "https://data.alpaca.markets/v1beta1/news",
+                              limit=50, sort="desc", exclude_content="true")
+        cutoff = now - LOOKBACK
+        for item in data.get("news", []) or []:
+            published = iso_epoch(item.get("created_at"))
+            if not cutoff <= published <= now + 120:
+                continue
+            article = {"title": item.get("headline"), "article_url": item.get("url"),
+                       "published_utc": item.get("created_at")}
+            for raw in item.get("symbols", []) or []:
+                symbol = str(raw).upper().strip()
+                if symbol:
+                    bucket = self.news_cache.setdefault(symbol, [])
+                    if article not in bucket:
+                        bucket.insert(0, article)
+        self.news_cache = {
+            symbol: [a for a in articles
+                     if iso_epoch(a.get("published_utc")) >= cutoff][:20]
+            for symbol, articles in self.news_cache.items()
+        }
+        return sum(len(v) for v in self.news_cache.values())
+
+    def cached_news(self, ticker, now):
+        cutoff = now - LOOKBACK
+        return [a for a in self.news_cache.get(ticker, [])
+                if iso_epoch(a.get("published_utc")) >= cutoff]
+
