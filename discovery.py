@@ -168,6 +168,13 @@ def iso_epoch(value):
         return 0
 
 
+class ProviderPreflightError(RuntimeError):
+    def __init__(self, step, error):
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        super().__init__(f"Scanner provider preflight {step}: " +
+                         (f"HTTP {status}" if status else type(error).__name__))
+
+
 class AlpacaDiscovery:
     """Use already-entitled SIP credentials, not IEX or delayed data."""
 
@@ -185,15 +192,21 @@ class AlpacaDiscovery:
 
     async def preflight(self, client):
         """Require a SIP response, a listed universe and reachable news."""
-        sample = await self.get(client, "https://data.alpaca.markets/v2/stocks/snapshots",
-                                symbols="AAPL,SPY", feed="sip")
-        data = sample.get("snapshots") or sample
-        if not all((data.get(ticker) or {}).get("latestQuote") for ticker in ("AAPL", "SPY")):
-            raise ValueError("SIP quote sample incomplete")
-        await self.refresh_universe(client)
-        if len(self.tickers) < 1000:
-            raise ValueError("U.S. market universe incomplete")
-        await self.news(client, "AAPL")
+        step = "sip_snapshot"
+        try:
+            sample = await self.get(client, "https://data.alpaca.markets/v2/stocks/snapshots",
+                                    symbols="AAPL,SPY", feed="sip")
+            data = sample.get("snapshots") or sample
+            if not all((data.get(ticker) or {}).get("latestQuote") for ticker in ("AAPL", "SPY")):
+                raise ValueError("SIP quote sample incomplete")
+            step = "listed_assets"
+            await self.refresh_universe(client)
+            if len(self.tickers) < 1000:
+                raise ValueError("U.S. market universe incomplete")
+            step = "news"
+            await self.news(client, "AAPL")
+        except Exception as exc:
+            raise ProviderPreflightError(step, exc) from None
         return len(self.tickers)
 
     async def refresh_universe(self, client):

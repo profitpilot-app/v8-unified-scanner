@@ -42,3 +42,13 @@ For an Alpaca rollout, set MARKET_DISCOVERY_REQUIRE_READY=true before deploying.
 Startup then verifies SIP snapshot access, listed universe size and news API
 access using the configured provider, without recording credentials or sending
 alerts. Passing preflight verifies access, not opening-session alert delivery.
+
+For slower read-only consumers, /alert-events?after=0 returns observed watch
+events by sequence with next_cursor. A row can be recovered even after it
+disappears from /alerts. The event keeps the first observed time, not an
+inferred replay time; older events are not current setups. Persist the cursor
+and use alert_id as the consumer's idempotency key. Events are stored in SQLite
+for up to seven days, surviving process restarts on the same persistent
+filesystem. Render Free has ephemeral storage, so events may be lost on sleep,
+restart, or deploy. cursor_may_be_reset flags a cursor ahead of the current
+database. No notification transport or exactly-once delivery is installed.

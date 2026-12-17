@@ -5,12 +5,13 @@ import time
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from alert_journal import AlertJournal
 from audit import AlertAudit
-from discovery import AlpacaDiscovery, MAX_AGE, rank_rows, scan, session
+from discovery import AlpacaDiscovery, MAX_AGE, ProviderPreflightError, rank_rows, scan, session
 from scanner import ALERTABLE, UnifiedScannerV9
 
 
@@ -26,6 +27,7 @@ def env_value(name, default=None):
 
 scanner = UnifiedScannerV9()
 audit = AlertAudit()
+alert_journal = AlertJournal(env_value("ALERT_EVENT_DB", "discovery_events.db"))
 discovered = {}
 discovery = {"enabled": False, "status": "disabled", "last_snapshot": None,
              "universe_rows": 0, "news_errors": 0}
@@ -45,6 +47,9 @@ async def discovery_loop(key, provider=None):
                 continue
             try:
                 rows, count, news_errors = await scan(client, key, provider=provider)
+                await asyncio.to_thread(alert_journal.record,
+                                        [row for row in rows.values() if row["state"] in ALERTABLE],
+                                        time.time())
                 discovered.clear()
                 discovered.update(rows)
                 discovery.update(status="live" if not news_errors else "news_degraded",
@@ -77,8 +82,8 @@ async def lifespan(app):
         try:
             async with httpx.AsyncClient(timeout=12, trust_env=False) as client:
                 universe = await provider.preflight(client)
-        except httpx.HTTPStatusError as exc:
-            raise RuntimeError(f"Scanner provider preflight returned HTTP {exc.response.status_code}") from None
+        except ProviderPreflightError:
+            raise
         except Exception as exc:
             raise RuntimeError(f"Scanner provider preflight failed: {type(exc).__name__}") from None
         discovery.update(preflight="passed", preflight_universe=universe)
@@ -183,6 +188,12 @@ def signal(ticker: str):
 @app.get("/alerts")
 def alerts():
     return [item for item in signals() if item.get("state") in ALERTABLE]
+
+
+@app.get("/alert-events")
+def alert_events(after: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500)):
+    """Captured watch events, including those that are no longer current."""
+    return alert_journal.read(after, limit, time.time())
 
 
 @app.get("/audit/{ticker}")
