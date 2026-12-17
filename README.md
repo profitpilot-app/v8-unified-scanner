@@ -1,20 +1,44 @@
-# Unified Early-Mover Scanner v9
-Live watchlist scanner combining the five recovered engines: Early Ignition Watch, Pre-Repricing Runner Watch, Asymmetric Stock Watch, Afternoon Catalyst Scan, and Early Stock Alerts.
+# Unified Scanner v9.2 — market-wide only
 
-## Current implementation
-Unified score, JAGX reverse-split microfloat override, post-split float turnover, +2–5% early alerts, ARMED/LATENT/PRECURSOR/BUILDING states, entry zone/ideal entry/chase limit, RVOL/velocity/float/breakout/catalyst/risk scoring, 5s/15s/60s event engine, reversal/decay states, ranked signal API, Alpaca snapshots plus WebSocket reconnect loop, and dashboard CORS.
+One U.S. market discovery queue, no fixed-symbol watch or WebSocket subscription.
+The old LIVE_FEED_ENABLED and SCAN_SYMBOLS flags do not start any watch.
+The old scoring engine remains for isolated manual diagnostics (/tick and
+/self-test); manual diagnostics do not enter the live discovery queue.
+This service never submits trades, and the visual preview is illustrative.
 
-## Live mode
-Set `LIVE_FEED_ENABLED=true`, `ALPACA_API_KEY`, and `ALPACA_API_SECRET`. Default stream is Alpaca IEX; change `ALPACA_STREAM_URL` only if your account is entitled to another feed. Configure up to 30 symbols with `SCAN_SYMBOLS` and optional non-price reference data with `SCANNER_REFERENCE_JSON`. Do not commit credentials.
+## Run locally
 
-Important: this is a configured-watchlist scanner, not a whole-market discovery feed. Alpaca supplies licensed quotes/trades; it does not supply reliable float, SEC/news, options, social data, or complete market depth. Those require separate providers. The engine uses conservative defaults when reference data is missing. Browser notifications work while the dashboard is open. It never places trades.
+    python -m pip install -r requirements.txt
+    python -m pytest -q
+    uvicorn main:app --host 127.0.0.1 --port 8080
 
-## Run
-`pip install -r requirements.txt && uvicorn main:app --host 0.0.0.0 --port 8080`
+Discovery requires MARKET_DISCOVERY_ENABLED=true and existing real-time data
+entitlements. Set production credentials securely, not in code or chat.
 
-## Test
-`pytest -q`
+- Default provider: Alpaca. Set ALPACA_API_KEY, ALPACA_API_SECRET and
+  ALPACA_ASSETS_ENV to match your existing paper or live keys (auto tries the alternate host only on an auth rejection). The only account
+  API used lists active U.S. equities read-only; data comes from SIP stock
+  snapshots in batches and Alpaca news. It starts the next sweep 60 seconds
+  after the prior sweep ends. IEX is not used as a full-market fallback.
+- Optional: with an existing real-time Massive plan, set
+  MARKET_DISCOVERY_PROVIDER=massive and MASSIVE_API_KEY. Poll delay is 15 seconds
+  after a sweep, and quotes and news require entitlements.
 
-Endpoints: `/`, `/health`, `/config`, `/signals`, `/alerts`, `/signal/{ticker}`, `/audit/{ticker}`, `POST /tick`, and `POST /self-test`.
+Discovery checks weekday 4:00 a.m.–3:00 p.m. Central. No OTC coverage. An alert
+requires a reported catalyst, fresh corroborating recent trading and a fresh
+spread no wider than 5%, dollar-volume checks, and a move of at least 2% but
+under 30%. Unknown, stale and extended candidates don't generate alerts.
+Dollar volume may be estimated and headline checks are not due diligence.
+Up to 12 ranked eligible symbols per sweep get news checks. Polling and provider
+limits mean some fast moves can still be missed.
 
-Educational/research software; signals are not guaranteed outcomes.
+/signals is the unified queue, /alerts is its eligible subset, and /health
+reports coverage state. Each ticker appears once with a stable Central-date
+alert_id. A notification client must persist alert IDs to prevent repeat pings;
+this release does not install such a client, deploy the service, or set a
+separate reminder. No brokerage order routes.
+
+For an Alpaca rollout, set MARKET_DISCOVERY_REQUIRE_READY=true before deploying.
+Startup then verifies SIP snapshot access, listed universe size and news API
+access using the configured provider, without recording credentials or sending
+alerts. Passing preflight verifies access, not opening-session alert delivery.
