@@ -48,13 +48,42 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(rows[0]["sources"], ["market_discovery"])
         self.assertEqual(rows[0]["alert_id"], "2026-12-16:CSAI")
 
-    def test_central_session(self):
-        for stamp, expected in [("2026-12-16T03:59:00-06:00", False),
-                                ("2026-12-16T04:00:00-06:00", True),
-                                ("2026-12-16T14:59:00-06:00", True),
-                                ("2026-12-16T15:00:00-06:00", False),
-                                ("2026-12-19T09:30:00-06:00", False)]:
-            self.assertEqual(d.session(datetime.fromisoformat(stamp).timestamp()), expected)
+    def test_scanner_is_continuous_for_overnight_catalysts(self):
+        for stamp in ["2026-12-16T03:59:00-06:00",
+                      "2026-12-16T15:00:00-06:00",
+                      "2026-12-19T09:30:00-06:00"]:
+            self.assertTrue(d.session(datetime.fromisoformat(stamp).timestamp()))
+
+    def test_patent_catalyst_and_affordability_are_separate(self):
+        expensive = self.snapshot("MRNA", move=12, close=250)
+        result = self.classify(
+            expensive,
+            self.news("Company granted new patent for lead program"))
+        self.assertEqual(result["state"], "PRECURSOR")
+        self.assertEqual(result["entry_status"], "QUALITY SIGNAL / UNAFFORDABLE")
+        self.assertEqual(result["affordability"]["whole_shares"], 0)
+        self.assertIn("Hold above", result["confirmation_trigger"])
+        self.assertIn("Spread above", result["invalidation"])
+
+    def test_previous_evening_news_cache_arms_symbol(self):
+        outer = self
+        class Provider:
+            def __init__(self):
+                self.cache = {}
+            async def market_news(self, client, now):
+                self.cache["AMIX"] = outer.news(
+                    "Company granted patent for platform", offset=-(12*3600))
+            def cached_news(self, ticker, now):
+                return self.cache.get(ticker, [])
+            async def snapshots(self, client):
+                return [outer.snapshot("AMIX", move=18.9)]
+            async def news(self, client, ticker):
+                return []
+        rows, count, failures = asyncio.run(
+            d.scan(None, None, self.now, Provider()))
+        self.assertEqual((count, failures), (1, 0))
+        self.assertEqual(rows["AMIX"]["state"], "PRECURSOR")
+        self.assertIn("patent", rows["AMIX"]["catalyst"]["title"].lower())
 
     def test_provider_failure_on_one_catalyst_does_not_kill_queue(self):
         outer = self
@@ -78,3 +107,4 @@ class DiscoveryTests(unittest.TestCase):
         candidate = d.candidate(row, self.now)
         self.assertEqual(candidate["spread_pct"], 4)
         self.assertEqual(candidate["daily_volume_usd"], 75000)
+
