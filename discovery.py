@@ -15,7 +15,18 @@ MAX_AGE = 180
 MIN_DOLLARS = 25_000
 MIN_MINUTE_DOLLARS = 1_000
 MAX_SPREAD = 5
+# Unverified-momentum tier (Dec 17, 2026, after WIMI): price/volume
+# acceleration alone alerts; no catalyst or watchlist membership required.
+MOMENTUM_MIN_GAIN = 15.0
+MOMENTUM_MIN_MINUTE_DOLLARS = 250_000
+MOMENTUM_PRECURSOR_MIN_GAIN = 15.0
+DO_NOT_CHASE_GAIN = 100.0
+SECOND_CHANCE_MIN_PULLBACK = 15.0
+SECOND_CHANCE_MAX_PULLBACK = 25.0
+ALERT_STATES = {"PRECURSOR", "UNVERIFIED MOMENTUM", "SECOND CHANCE"}
 LOOKBACK = 24 * 3600
+COVERAGE_LABEL = "Market-wide discovery · IEX-only real-time confirmation · not consolidated SIP coverage."
+COVERAGE_NOTE = "No IEX signal does not mean nothing moved across the entire market."
 BUDGET = float(os.getenv("SCANNER_ACCOUNT_BUDGET", "20.52"))
 POSITIVE = re.compile(r"\b(acquir(?:e|es|ing)|acquisition|merger|earnings|financial results|"
                       r"contract|supply agreement|fda approval|phase [23]|raises guidance|"
@@ -75,6 +86,9 @@ def candidate(row, now):
         "daily_volume_usd": round(dollars), "minute_volume_usd": round(minute_dollars),
         "spread_pct": round(spread, 3) if spread is not None else None,
         "bid": bid or None, "ask": ask or None,
+        "prev_close": close,
+        "minute_volume": num(minute.get("v")),
+        "cumulative_volume": av or num(day.get("v")),
         "session_high": num(day.get("h")) or None,
         "session_low": num(day.get("l")) or None,
         "timestamp": ts, "score": 0, "source": "market_discovery",
@@ -82,7 +96,75 @@ def candidate(row, now):
     }
 
 
-def classify(row, articles, now):
+class SecondChanceTracker:
+    """Session state for names that ran over +30% (Dec 17, 2026).
+
+    Such names are not dropped: they arm Second-Chance Watch and
+    re-alert only on a 15-25% pullback off the intraday high while
+    holding above the prior close with real volume and a sane spread.
+    Deeper than 25% is a falling knife: no alert. Once alerted,
+    breaking the pullback low invalidates the setup and there is no
+    re-alert that session.
+    """
+
+    def __init__(self):
+        self.session_date = None
+        self.names = {}
+
+    def observe(self, row, now):
+        date = datetime.fromtimestamp(now, CT).date()
+        if date != self.session_date:
+            self.session_date, self.names = date, {}
+        price = row["price"]
+        high = max(price, row.get("session_high") or price)
+        rec = self.names.setdefault(row["ticker"], {
+            "high": high, "armed": False, "alerted": False,
+            "invalidated": False, "spent": False, "pullback_low": None})
+        rec["high"] = max(rec["high"], high)
+        prev_close = row.get("prev_close") or 0
+        high_gain = (rec["high"] / prev_close - 1) * 100 if prev_close else 0
+        if row["day_change_pct"] >= 30 or high_gain >= 30:
+            rec["armed"] = True
+        pullback = (rec["high"] - price) / rec["high"] * 100 if rec["high"] else 0
+        info = {"armed": rec["armed"], "intraday_high": rec["high"],
+                "pullback_pct": round(pullback, 2), "status": "watching"}
+        if not rec["armed"]:
+            return info
+        if rec["invalidated"]:
+            info["status"] = "invalidated"
+            return info
+        if rec["alerted"]:
+            if price < rec["pullback_low"]:
+                rec["invalidated"] = True
+                info["status"] = "invalidated"
+                return info
+            rec["pullback_low"] = min(rec["pullback_low"], price)
+            if SECOND_CHANCE_MIN_PULLBACK <= pullback <= SECOND_CHANCE_MAX_PULLBACK:
+                info["status"] = "alert"
+            else:
+                rec["spent"] = True  # left the zone; no re-alert today
+            return info
+        if rec["spent"]:
+            return info
+        if pullback > SECOND_CHANCE_MAX_PULLBACK:
+            info["status"] = "too_deep"
+            return info
+        volume_ok = (row["minute_fresh"]
+                     and row["daily_volume_usd"] >= MIN_DOLLARS
+                     and row["minute_volume_usd"] >= MIN_MINUTE_DOLLARS)
+        spread_ok = row["spread_pct"] is not None and row["spread_pct"] <= MAX_SPREAD
+        if (SECOND_CHANCE_MIN_PULLBACK <= pullback <= SECOND_CHANCE_MAX_PULLBACK
+                and prev_close and price > prev_close and volume_ok and spread_ok):
+            rec["alerted"] = True
+            rec["pullback_low"] = price
+            info["status"] = "alert"
+        return info
+
+
+SECOND_CHANCE = SecondChanceTracker()
+
+
+def classify(row, articles, now, second_chance=None):
     row = dict(row)
     gain = row["day_change_pct"]
     state, reason = "WATCH", "CATALYST_UNVERIFIED"
@@ -100,13 +182,30 @@ def classify(row, articles, now):
         if POSITIVE.search(title):
             row.setdefault("catalyst", {"title": title, "timestamp": published,
                                       "url": article["article_url"]})
+    liquid = (row["minute_fresh"] and row["daily_volume_usd"] >= MIN_DOLLARS
+              and row["minute_volume_usd"] >= MIN_MINUTE_DOLLARS)
+    spread_ok = row["spread_pct"] is not None and row["spread_pct"] <= MAX_SPREAD
+    sc = second_chance or {}
+    # Price/volume acceleration alone; no catalyst required (WIMI rule).
+    momentum = (gain >= MOMENTUM_MIN_GAIN and liquid and spread_ok
+                and row["minute_volume_usd"] >= MOMENTUM_MIN_MINUTE_DOLLARS)
     if gain >= 500:
-        reason = "VERIFY_PRIOR_CLOSE_AND_CORPORATE_ACTION"
+        state, reason = "EXTENDED / CHASE RISK", "VERIFY_PRIOR_CLOSE_AND_CORPORATE_ACTION"
+    elif gain >= DO_NOT_CHASE_GAIN:
+        state, reason = "EXTENDED / CHASE RISK", "DO_NOT_CHASE_EXTREME_VOLATILITY"
     elif reason == "FINANCING_OR_CORPORATE_ACTION_RISK":
         pass
+    elif sc.get("status") == "alert":
+        state, reason = "SECOND CHANCE", "SECOND_CHANCE_PULLBACK"
+        row["score"] = 58
+    elif sc.get("status") == "invalidated":
+        state, reason = "WATCH", "SECOND_CHANCE_INVALIDATED"
+    elif momentum:
+        state, reason = "UNVERIFIED MOMENTUM", "UNVERIFIED_MOMENTUM_EXTREME_RISK"
+        row["score"] = 55
     elif gain >= 30:
         state, reason = "EXTENDED / CHASE RISK", "ABOVE_DISCOVERY_CAP"
-    elif not row["minute_fresh"] or row["daily_volume_usd"] < MIN_DOLLARS or row["minute_volume_usd"] < MIN_MINUTE_DOLLARS:
+    elif not liquid:
         reason = "LIQUIDITY_UNCONFIRMED"
     elif row["spread_pct"] is None:
         reason = "FRESH_QUOTE_UNAVAILABLE"
@@ -115,21 +214,52 @@ def classify(row, articles, now):
     elif "catalyst" in row:
         state, reason = "PRECURSOR", "MARKET_DISCOVERY_WATCH"
         row["score"] = min(60, 40 + int(gain))
+    elif gain >= MOMENTUM_PRECURSOR_MIN_GAIN:
+        reason = "MOMENTUM_PRECURSOR"
+    if sc:
+        row["second_chance"] = sc
+    labels = {
+        "PRECURSOR": "CATALYST PRECURSOR",
+        "UNVERIFIED MOMENTUM": "UNVERIFIED MOMENTUM — EXTREME RISK",
+        "SECOND CHANCE": "SECOND CHANCE — PULLBACK ALERT",
+    }
+    alert_label = labels.get(state, state)
+    if reason in {"DO_NOT_CHASE_EXTREME_VOLATILITY",
+                  "VERIFY_PRIOR_CLOSE_AND_CORPORATE_ACTION"}:
+        alert_label = "DO NOT CHASE — EXTREME VOLATILITY"
     reference = row.get("ask") or row.get("price") or 0
     shares = int(BUDGET // reference) if reference > 0 and BUDGET > 0 else 0
-    qualified = state == "PRECURSOR"
+    qualified = state in ALERT_STATES
+    if state == "UNVERIFIED MOMENTUM":
+        entry_status = "UNVERIFIED MOMENTUM — EXTREME RISK / NOT A BUY SIGNAL"
+        trigger = ("No catalyst verified. Momentum alert only; any entry "
+                   "needs fresh confirmation and a defined exit")
+        invalidation = "Momentum breaks or spread widens; do not chase past +100%"
+    elif state == "SECOND CHANCE":
+        entry_status = ("SECOND CHANCE ALERT — CONFIRMATION REQUIRED" if shares
+                        else "SECOND CHANCE / UNAFFORDABLE")
+        trigger = (f'Pullback {sc.get("pullback_pct")}% off intraday high '
+                   f'${sc.get("intraday_high", 0):.4g}, holding above prior close')
+        invalidation = "Break of the pullback low invalidates; no re-alert this session"
+    else:
+        entry_status = ("ACTIONABLE ALERT — CONFIRMATION REQUIRED" if qualified and shares else
+                        "QUALITY SIGNAL / UNAFFORDABLE" if qualified else
+                        "WATCH ONLY / NO ENTRY")
+        trigger = (f'Hold above ${reference:.4g} for two consecutive scans with spread <= {MAX_SPREAD:.1f}%'
+                   if qualified and reference > 0 else
+                   "No entry trigger until catalyst, price, liquidity and spread qualify")
+        invalidation = f"Spread above {MAX_SPREAD:.1f}% or two-scan price hold fails"
     row.update(
         affordability={"budget": BUDGET, "whole_shares": shares,
                        "status": "AFFORDABLE" if shares else "UNAFFORDABLE"},
-        entry_status=("ACTIONABLE ALERT — CONFIRMATION REQUIRED" if qualified and shares else
-                      "QUALITY SIGNAL / UNAFFORDABLE" if qualified else
-                      "WATCH ONLY / NO ENTRY"),
-        confirmation_trigger=(
-            f'Hold above ${reference:.4g} for two consecutive scans with spread <= {MAX_SPREAD:.1f}%'
-            if qualified and reference > 0 else
-            "No entry trigger until catalyst, price, liquidity and spread qualify"
-        ),
-        invalidation=(f"Spread above {MAX_SPREAD:.1f}% or two-scan price hold fails"),
+        entry_status=entry_status,
+        confirmation_trigger=trigger,
+        invalidation=invalidation,
+        alert_label=alert_label,
+        alert_type={"PRECURSOR": "catalyst_precursor",
+                    "UNVERIFIED MOMENTUM": "early_momentum",
+                    "SECOND CHANCE": "second_chance"}.get(state, "none"),
+        coverage=COVERAGE_LABEL,
         state=state, reason=reason, watch_only=True,
                alert_id=f'{datetime.fromtimestamp(now, CT).date()}:{row["ticker"]}')
     return row
@@ -144,7 +274,7 @@ async def fetch(client, key, path, **params):
     return data
 
 
-async def scan(client, key, now=None, provider=None):
+async def scan(client, key, now=None, provider=None, tracker=None):
     now = now if now is not None else time.time()
     market_news_error = 0
     if provider and hasattr(provider, "market_news"):
@@ -179,8 +309,13 @@ async def scan(client, key, now=None, provider=None):
                                       order="desc", sort="published_utc")
                 enriched[row["ticker"]] = payload.get("results") or []
     outcomes = await asyncio.gather(*(enrich(c) for c in eligible[:12]), return_exceptions=True)
-    return ({c["ticker"]: classify(c, enriched.get(c["ticker"], []), now)
-             for c in ranked[:60] + eligible[:12]}, len(snapshots),
+    tracker = tracker if tracker is not None else SECOND_CHANCE
+    classified = {c["ticker"]: classify(c, enriched.get(c["ticker"], []), now,
+                                        tracker.observe(c, now))
+                  for c in ranked}
+    keep = {c["ticker"] for c in ranked[:60] + eligible[:12]}
+    keep |= {t for t, r in classified.items() if r["state"] in ALERT_STATES}
+    return ({t: classified[t] for t in keep}, len(snapshots),
             market_news_error + sum(isinstance(o, Exception) for o in outcomes))
 
 
@@ -207,7 +342,7 @@ class ProviderPreflightError(RuntimeError):
 
 
 class AlpacaDiscovery:
-    """Use already-entitled SIP credentials, not IEX or delayed data."""
+    """Use IEX real-time confirmation; the account has no SIP entitlement."""
 
     def __init__(self, key, secret, paper=True, allow_asset_fallback=False):
         self.headers = {"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret}
@@ -223,14 +358,14 @@ class AlpacaDiscovery:
         return response.json()
 
     async def preflight(self, client):
-        """Require a SIP response, a listed universe and reachable news."""
-        step = "sip_snapshot"
+        """Require an IEX response, a listed universe and reachable news."""
+        step = "iex_snapshot"
         try:
             sample = await self.get(client, "https://data.alpaca.markets/v2/stocks/snapshots",
-                                    symbols="AAPL,SPY", feed="sip")
+                                    symbols="AAPL,SPY", feed="iex")
             data = sample.get("snapshots") or sample
             if not all((data.get(ticker) or {}).get("latestQuote") for ticker in ("AAPL", "SPY")):
-                raise ValueError("SIP quote sample incomplete")
+                raise ValueError("IEX quote sample incomplete")
             step = "listed_assets"
             await self.refresh_universe(client)
             if len(self.tickers) < 1000:
@@ -263,7 +398,7 @@ class AlpacaDiscovery:
         async def batch(tickers):
             async with sem:
                 data = await self.get(client, "https://data.alpaca.markets/v2/stocks/snapshots",
-                                      symbols=",".join(tickers), feed="sip")
+                                      symbols=",".join(tickers), feed="iex")
             return [self.normalize(symbol, snap) for symbol, snap in (data.get("snapshots") or data).items()
                     if isinstance(snap, dict)]
         groups = [self.tickers[i:i+100] for i in range(0, len(self.tickers), 100)]

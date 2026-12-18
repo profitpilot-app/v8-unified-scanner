@@ -1,4 +1,4 @@
-# Unified Scanner v10.0 — continuous catalyst-first discovery
+# Unified Scanner v10.0 — continuous market-wide discovery
 
 One U.S. market discovery queue, no fixed-symbol watch or WebSocket subscription.
 The old LIVE_FEED_ENABLED and SCAN_SYMBOLS flags do not start any watch.
@@ -17,24 +17,53 @@ entitlements. Set production credentials securely, not in code or chat.
 
 - Default provider: Alpaca. Set ALPACA_API_KEY, ALPACA_API_SECRET and
   ALPACA_ASSETS_ENV to match your existing paper or live keys (auto tries the alternate host only on an auth rejection). The only account
-  API used lists active U.S. equities read-only; data comes from SIP stock
+  API used lists active U.S. equities read-only; data comes from IEX stock
   snapshots in batches and Alpaca news. It starts the next sweep 60 seconds
   after the prior sweep ends. A market-wide news cache arms symbols for 24
-  hours, including headlines published the previous evening. IEX is not used
-  as a full-market fallback.
+  hours, including headlines published the previous evening. Coverage:
+  "Market-wide discovery · IEX-only real-time confirmation · not consolidated SIP coverage."
+  No IEX signal does not mean nothing moved across the entire market.
 - Optional: with an existing real-time Massive plan, set
   MARKET_DISCOVERY_PROVIDER=massive and MASSIVE_API_KEY. Poll delay is 15 seconds
   after a sweep, and quotes and news require entitlements.
 
 Discovery runs continuously; fresh-quote checks prevent stale rows outside
-active trading. No OTC coverage. An alert
-requires a reported catalyst, fresh corroborating recent trading and a fresh
-spread no wider than 5%, dollar-volume checks, and a move of at least 2% but
-under 30%. Unknown, stale and extended candidates don't generate alerts.
-Dollar volume may be estimated and headline checks are not due diligence.
-Up to 12 ranked eligible symbols per sweep get direct news checks in addition
-to the market-wide cache. Polling and provider limits mean some fast moves can
-still be missed.
+active trading. No OTC coverage. Three alert tiers (Dec 17, 2026, after
+WIMI was missed outside the old six-symbol watchlist):
+
+1. **Catalyst precursor** — reported catalyst, fresh trading, spread no
+   wider than 5%, dollar-volume checks, move at least 2% but under 30%.
+2. **Unverified momentum — extreme risk** — price/volume acceleration
+   alone (gain at least 15% with at least $250K traded in the latest
+   minute, liquid, spread within 5%). No catalyst or watchlist
+   membership required. This is an alert, not a buy signal; a weaker
+   move shows as a momentum precursor watch. Past +100% the label flips
+   to **DO NOT CHASE — EXTREME VOLATILITY**, a warning only.
+3. **Second chance** — a name that ran over +30% is not dropped. It
+   re-alerts only on a 15-25% pullback off its intraday high while
+   holding above the prior close with real volume and a sane spread.
+   Deeper than 25% is a falling knife: no alert. Breaking the pullback
+   low after an alert invalidates the setup, with no re-alert that
+   session.
+
+WIMI (Dec 17, 2026) is a mandatory regression test
+(tests/test_momentum_second_chance.py): prior close $0.399, precursor
+5:21 AM CT at $0.494 (+23.8%), and the completed 5:30 AM CT candle
+($0.603, +51.1%, 775,178 shares) must produce an unverified-momentum
+alert at its data-available time, 5:31 AM CT — candle-start vs alert
+time is labeled honestly. A replay pass is not live proof: the deployed
+service must still prove it discovers tickers outside the old watchlist
+and that a labeled test alert reaches Daniel.
+
+Coverage limits, honestly: "Market-wide discovery · IEX-only real-time
+confirmation · not consolidated SIP coverage." IEX prints evaluate every
+eligible symbol, but activity on other exchanges can be missed; full
+consolidated coverage requires SIP entitlement, which this account does
+not have. No IEX signal does not mean nothing moved across the entire
+market. Dollar volume may be estimated and headline checks are not due
+diligence. Up to 12 ranked eligible symbols per sweep get direct news
+checks in addition to the market-wide cache. Polling and provider limits
+mean some fast moves can still be missed.
 
 /signals is the unified queue, /alerts is its eligible subset, and /health
 reports coverage state. Each ticker appears once with a stable Central-date
@@ -48,7 +77,7 @@ labels affordability without ever hiding a higher-priced quality signal. No
 brokerage order routes.
 
 For an Alpaca rollout, set MARKET_DISCOVERY_REQUIRE_READY=true before deploying.
-Startup then verifies SIP snapshot access, listed universe size and news API
+Startup then verifies IEX snapshot access, listed universe size and news API
 access using the configured provider, without recording credentials or sending
 alerts. Passing preflight verifies access, not opening-session alert delivery.
 

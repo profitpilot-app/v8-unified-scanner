@@ -11,7 +11,8 @@ from pydantic import BaseModel
 
 from alert_journal import AlertJournal
 from audit import AlertAudit
-from discovery import AlpacaDiscovery, MAX_AGE, ProviderPreflightError, rank_rows, scan, session
+from discovery import (COVERAGE_LABEL, COVERAGE_NOTE, AlpacaDiscovery, MAX_AGE,
+                       ProviderPreflightError, rank_rows, scan, session)
 from scanner import ALERTABLE, UnifiedScannerV9
 
 
@@ -29,7 +30,8 @@ scanner = UnifiedScannerV9()
 audit = AlertAudit()
 alert_journal = AlertJournal(env_value("ALERT_EVENT_DB", "discovery_events.db"))
 discovered = {}
-discovery = {"enabled": False, "status": "disabled", "last_snapshot": None,
+discovery = {"enabled": False, "status": "disabled", "coverage": COVERAGE_LABEL,
+             "coverage_note": COVERAGE_NOTE, "last_snapshot": None,
              "universe_rows": 0, "news_errors": 0,
              "delivery": "not_configured"}
 
@@ -83,6 +85,10 @@ async def deliver_alerts(client, rows, now):
             "price": signal.get("price"),
             "day_change_pct": signal.get("day_change_pct"),
             "state": signal.get("state"),
+            "reason": signal.get("reason"),
+            "alert_label": signal.get("alert_label"),
+            "second_chance": signal.get("second_chance"),
+            "coverage": COVERAGE_LABEL,
             "catalyst": signal.get("catalyst"),
             "spread_pct": signal.get("spread_pct"),
             "confirmation_trigger": signal.get("confirmation_trigger"),
@@ -124,7 +130,7 @@ async def lifespan(app):
     gate = env_value("MARKET_DISCOVERY_REQUIRE_READY", "false").lower() == "true"
     if gate:
         if not provider:
-            raise RuntimeError("Scanner rollout requires enabled Alpaca SIP configuration")
+            raise RuntimeError("Scanner rollout requires enabled Alpaca IEX configuration")
         try:
             async with httpx.AsyncClient(timeout=12, trust_env=False) as client:
                 universe = await provider.preflight(client)
@@ -189,12 +195,12 @@ class Tick(BaseModel):
 
 @app.get("/")
 def root():
-    return {"name": "Unified Early-Mover Scanner", "version": "10.0.0", "feed": {"coverage": "market_wide", "mode": discovery["status"]}, "discovery": discovery, "signals": len(signals()), "execution": "alerts_only_no_trading"}
+    return {"name": "Unified Early-Mover Scanner", "version": "10.0.0", "feed": {"coverage": COVERAGE_LABEL, "coverage_note": COVERAGE_NOTE, "mode": discovery["status"]}, "discovery": discovery, "signals": len(signals()), "execution": "alerts_only_no_trading"}
 
 
 @app.get("/health")
 def health():
-    return {"ok": True, "feed": {"coverage": "market_wide", "mode": discovery["status"]}, "discovery": discovery, "symbols": len(scanner.mem), "signal_count": len(signals())}
+    return {"ok": True, "feed": {"coverage": COVERAGE_LABEL, "coverage_note": COVERAGE_NOTE, "mode": discovery["status"]}, "discovery": discovery, "symbols": len(scanner.mem), "signal_count": len(signals())}
 
 
 @app.get("/config")
@@ -202,11 +208,16 @@ def config():
     return {
         "version": "10.0.0",
         "symbols": [],
-        "coverage": "U.S. market-wide discovery only; no fixed ticker list",
+        "coverage": COVERAGE_LABEL,
+        "coverage_note": COVERAGE_NOTE,
         "discovery": discovery,
         "alert_delivery": "dashboard polling plus optional persistent server webhook with acknowledgment",
         "polling": "continuous: 60 seconds Alpaca, 15 seconds Massive",
         "catalyst_lookback_hours": 24,
+        "alert_tiers": ["CATALYST PRECURSOR (verified headline, +2% to +30%)",
+                        "UNVERIFIED MOMENTUM — EXTREME RISK (price/volume alone, no catalyst)",
+                        "SECOND CHANCE (15-25% pullback after a +30% run)",
+                        "DO NOT CHASE — EXTREME VOLATILITY (past +100%, warning only)"],
         "account_budget_context": float(env_value("SCANNER_ACCOUNT_BUDGET", "20.52")),
         "trade_execution": False,
     }
