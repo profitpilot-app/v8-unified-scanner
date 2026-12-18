@@ -315,6 +315,16 @@ async def scan(client, key, now=None, provider=None, tracker=None):
                   for c in ranked}
     keep = {c["ticker"] for c in ranked[:60] + eligible[:12]}
     keep |= {t for t, r in classified.items() if r["state"] in ALERT_STATES}
+    # Dec 18, 2026: JUNS/WFF/OMSW/TKLF vanished from /signals because
+    # retention was top-60 by minute dollars only and EXTENDED names are
+    # not alert states. Always retain the day's biggest gainers and every
+    # extended/second-chance-armed name so do-not-chase and pullback
+    # tracking stay visible even in a quiet minute.
+    by_gain = sorted(ranked, key=lambda c: c["day_change_pct"], reverse=True)
+    keep |= {c["ticker"] for c in by_gain[:25]}
+    keep |= {t for t, r in classified.items()
+             if r["day_change_pct"] >= 30
+             or (r.get("second_chance") or {}).get("armed")}
     return ({t: classified[t] for t in keep}, len(snapshots),
             market_news_error + sum(isinstance(o, Exception) for o in outcomes))
 

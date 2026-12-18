@@ -108,3 +108,22 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(candidate["spread_pct"], 4)
         self.assertEqual(candidate["daily_volume_usd"], 75000)
 
+
+    def test_extended_gainer_retained_despite_quiet_minute(self):
+        # Dec 18, 2026 JUNS regression: +213% name with tiny minute
+        # dollars must stay in /signals, not fall out of top-60 retention.
+        outer = self
+        class Provider:
+            async def snapshots(self, client):
+                rows = [outer.snapshot(f"FILL{i}", move=3, volume=900000)
+                        for i in range(70)]
+                rows.append(outer.snapshot("JUNS", move=213, close=1.0, volume=10))
+                return rows
+            async def news(self, client, ticker):
+                return []
+        rows, count, failures = asyncio.run(
+            d.scan(None, None, self.now, Provider(),
+                   tracker=d.SecondChanceTracker()))
+        self.assertIn("JUNS", rows)
+        self.assertEqual(rows["JUNS"]["alert_label"],
+                         "DO NOT CHASE — EXTREME VOLATILITY")
