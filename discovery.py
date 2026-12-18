@@ -59,7 +59,76 @@ def session(now):
     return True
 
 
-def candidate(row, now):
+# Alert state machine (Dec 18, 2026, GPUS request). Legacy `state`
+# strings stay for existing consumers; `alert_state` is the machine:
+# OBSERVE -> EARLY MOMENTUM -> CONFIRMED, or EXTENDED past +30%
+# (DO NOT CHASE past ~+100%, retained, never dropped), SECOND CHANCE
+# on a controlled 15-25% pullback, INVALIDATED when structure breaks.
+ALERT_STATES_MACHINE = ("OBSERVE", "EARLY MOMENTUM", "CONFIRMED",
+                        "EXTENDED", "SECOND CHANCE", "INVALIDATED")
+
+
+def session_label(now):
+    """Exact trading session for a timestamp, Central Time."""
+    stamp = datetime.fromtimestamp(now, CT)
+    if stamp.weekday() >= 5:
+        return "weekend_closed"
+    minutes = stamp.hour * 60 + stamp.minute
+    if 3 * 60 <= minutes < 8 * 60 + 30:
+        return "premarket"
+    if 8 * 60 + 30 <= minutes < 15 * 60:
+        return "regular"
+    if 15 * 60 <= minutes < 19 * 60:
+        return "after_hours"
+    return "overnight"
+
+
+def iso_ct(ts):
+    return datetime.fromtimestamp(ts, CT).isoformat() if ts else None
+
+
+def split_factor(action):
+    """Price multiplier for a split effective today, or None.
+
+    A 1-for-10 reverse split (WFF, Dec 18, 2026) makes the raw prior
+    close 10x too low, so the adjusted prior close is raw * 10.
+    Accepts provider shapes: {old_rate, new_rate}, {split_from,
+    split_to}, or an explicit {price_factor}.
+    """
+    if not isinstance(action, dict):
+        return None
+    factor = num(action.get("price_factor"))
+    if factor > 0:
+        return factor
+    old = num(action.get("old_rate") or action.get("split_from"))
+    new = num(action.get("new_rate") or action.get("split_to"))
+    if old > 0 and new > 0 and old != new:
+        return old / new
+    return None
+
+
+def adjust_prev_close(row, action):
+    """Apply a verified split to prev_close and recompute the gain."""
+    factor = split_factor(action)
+    if not factor or factor == 1 or not row.get("raw_prev_close"):
+        return row
+    row = dict(row)
+    row["prev_close"] = row["raw_prev_close"] * factor
+    row["day_change_pct"] = round((row["price"] / row["prev_close"] - 1) * 100, 6)
+    row["corporate_action"] = {
+        "status": "verified_split_adjusted",
+        "type": action.get("type") or "split",
+        "price_factor": factor,
+        "ex_date": action.get("ex_date") or action.get("effective_date"),
+        "raw_prev_close": row["raw_prev_close"],
+        "adjusted_prev_close": row["prev_close"],
+    }
+    return row
+
+
+def candidate(snapshot, now):
+    row = snapshot
+    input_action = row.get("corporate_action")
     symbol = row.get("ticker", "")
     day, prev, minute = (row.get(k) or {} for k in ("day", "prevDay", "min"))
     trade, q = (row.get(k) or {} for k in ("lastTrade", "lastQuote"))
@@ -70,30 +139,59 @@ def candidate(row, now):
     if not symbol or price <= 0 or close <= 0 or not fresh(ts, now):
         return None
     move = round((price / close - 1) * 100, 6)
-    if move < 2:
-        return None
     minute_dollars = num(minute.get("v")) * (num(minute.get("vw")) or num(minute.get("c")))
     # Snapshot cumulative volume includes premarket; dailyBar may omit it.
     av = num(minute.get("av"))
     dollars = (av * price if av > 0 else
                num(day.get("v")) * (num(day.get("vw")) or num(day.get("c"))))
     bid, ask = num(q.get("p")), num(q.get("P"))
+    quote_ts = epoch(q.get("t"))
     spread = (ask - bid) / ((ask + bid) / 2) * 100 if (
-        0 < bid <= ask and fresh(epoch(q.get("t")), now)
+        0 < bid <= ask and fresh(quote_ts, now)
     ) else None
-    return {
+    cumulative = av or num(day.get("v"))
+    prev_volume = num(prev.get("v"))
+    minute_volume = num(minute.get("v"))
+    row = {
         "ticker": symbol.upper(), "price": price, "day_change_pct": move,
         "daily_volume_usd": round(dollars), "minute_volume_usd": round(minute_dollars),
         "spread_pct": round(spread, 3) if spread is not None else None,
         "bid": bid or None, "ask": ask or None,
-        "prev_close": close,
-        "minute_volume": num(minute.get("v")),
-        "cumulative_volume": av or num(day.get("v")),
+        "prev_close": close, "raw_prev_close": close,
+        "prev_close_verified": False,
+        "corporate_action": {"status": "not_checked",
+                             "raw_prev_close": close,
+                             "adjusted_prev_close": close},
+        "minute_volume": minute_volume,
+        "cumulative_volume": cumulative,
+        "prev_day_volume": prev_volume or None,
+        # RVOL vs prior day: cumulative share of yesterday's volume,
+        # and this minute vs yesterday's average minute (390/day).
+        # Labeled by method; None when prior volume is unavailable,
+        # never silently presented as a same-time-of-day RVOL.
+        "rvol": (round(cumulative / prev_volume, 3)
+                 if prev_volume > 0 else None),
+        "minute_rvol": (round(minute_volume / (prev_volume / 390), 3)
+                        if prev_volume > 0 else None),
+        "rvol_method": ("cumulative_vs_prior_day_volume"
+                        if prev_volume > 0 else "unavailable_no_prior_volume"),
         "session_high": num(day.get("h")) or None,
         "session_low": num(day.get("l")) or None,
-        "timestamp": ts, "score": 0, "source": "market_discovery",
+        "session_open": num(day.get("o")) or None,
+        "timestamp": ts, "timestamp_ct": iso_ct(ts),
+        "session": session_label(now),
+        "quote_timestamp": quote_ts or None,
+        "quote_age_seconds": round(now - quote_ts, 1) if quote_ts else None,
+        "trade_age_seconds": round(now - ts, 1),
+        "quote_fresh": fresh(quote_ts, now),
+        "feed": "IEX", "sip": False,
+        "score": 0, "source": "market_discovery",
         "minute_fresh": fresh(minute_ts, now),
     }
+    # A split supplied with the snapshot (or fetched in scan()) fixes
+    # the WFF/ZNB unadjusted-prev-close distortion before classify().
+    row = adjust_prev_close(row, input_action)
+    return row if row["day_change_pct"] >= 2 else None
 
 
 class SecondChanceTracker:
@@ -127,7 +225,8 @@ class SecondChanceTracker:
             rec["armed"] = True
         pullback = (rec["high"] - price) / rec["high"] * 100 if rec["high"] else 0
         info = {"armed": rec["armed"], "intraday_high": rec["high"],
-                "pullback_pct": round(pullback, 2), "status": "watching"}
+                "pullback_pct": round(pullback, 2), "status": "watching",
+                "pullback_low": rec["pullback_low"]}
         if not rec["armed"]:
             return info
         if rec["invalidated"]:
@@ -157,6 +256,7 @@ class SecondChanceTracker:
                 and prev_close and price > prev_close and volume_ok and spread_ok):
             rec["alerted"] = True
             rec["pullback_low"] = price
+            info["pullback_low"] = price
             info["status"] = "alert"
         return info
 
@@ -164,11 +264,88 @@ class SecondChanceTracker:
 SECOND_CHANCE = SecondChanceTracker()
 
 
-def classify(row, articles, now, second_chance=None):
+class SignalHistory:
+    """Per-session observations: acceleration + alert latency stamps.
+
+    first_seen = first scan the name qualified as a candidate;
+    first_qualified = first scan it reached an alert state;
+    alert_created = when that alert row was built. phone_received is
+    only set by an acknowledgment (alert_journal), never inferred
+    from discovery — discovery without delivery is not an alert.
+    """
+
+    def __init__(self):
+        self.session_date = None
+        self.names = {}
+
+    def observe(self, row, now):
+        date = datetime.fromtimestamp(now, CT).date()
+        if date != self.session_date:
+            self.session_date, self.names = date, {}
+        rec = self.names.setdefault(row["ticker"], {
+            "first_seen": now, "first_qualified": None,
+            "alert_created": None, "observations": []})
+        obs = rec["observations"]
+        if not obs or now - obs[-1][0] >= 20:
+            obs.append((now, row["price"], row["minute_volume"],
+                        row["cumulative_volume"]))
+            del obs[:-40]
+        def change(seconds):
+            past = [o for o in obs
+                    if seconds - 30 <= now - o[0] <= seconds + 60]
+            if not past or past[-1][1] <= 0:
+                return None
+            return round((row["price"] / past[-1][1] - 1) * 100, 3)
+        one, five = change(60), change(300)
+        return {
+            "price_change_1m_pct": one,
+            "price_change_5m_pct": five,
+            # Acceleration: last minute's rate vs the 5-minute average.
+            "acceleration_pct_per_min": (
+                round(one - five / 5, 3)
+                if one is not None and five is not None else None),
+            "observations": len(obs),
+            "latency": {
+                "first_seen": rec["first_seen"],
+                "first_seen_ct": iso_ct(rec["first_seen"]),
+                "first_qualified": rec["first_qualified"],
+                "first_qualified_ct": iso_ct(rec["first_qualified"]),
+                "alert_created": rec["alert_created"],
+                "alert_created_ct": iso_ct(rec["alert_created"]),
+                "phone_received": None,
+                "phone_received_ct": None,
+            },
+            "_rec": rec,
+        }
+
+    @staticmethod
+    def mark_qualified(history, now):
+        rec = history.pop("_rec", None)
+        if rec is not None and rec["first_qualified"] is None:
+            rec["first_qualified"] = now
+            rec["alert_created"] = now
+            history["latency"].update(
+                first_qualified=now, first_qualified_ct=iso_ct(now),
+                alert_created=now, alert_created_ct=iso_ct(now))
+        return history
+
+
+HISTORY = SignalHistory()
+
+
+def classify(row, articles, now, second_chance=None,
+             news_status="not_checked", history=None):
     row = dict(row)
     gain = row["day_change_pct"]
     state, reason = "WATCH", "CATALYST_UNVERIFIED"
-    for article in articles:
+    # News-feed failure is displayed, never read as "no news", and it
+    # never suppresses an unverified-momentum alert.
+    catalyst = {"status": ("news_unavailable" if news_status == "unavailable"
+                           else "not_checked" if news_status == "not_checked"
+                           else "none_verified"),
+                "title": None, "source": None, "url": None,
+                "published_at": None, "published_ct": None}
+    for article in articles or []:
         title = article.get("title") or ""
         try:
             published = datetime.fromisoformat(article["published_utc"].replace("Z", "+00:00")).timestamp()
@@ -178,10 +355,21 @@ def classify(row, articles, now, second_chance=None):
             continue
         if RISK.search(title):
             reason = "FINANCING_OR_CORPORATE_ACTION_RISK"
+            catalyst.update(status="risk_headline", title=title,
+                            source=article.get("source"),
+                            url=article["article_url"],
+                            published_at=published,
+                            published_ct=iso_ct(published))
             break
-        if POSITIVE.search(title):
-            row.setdefault("catalyst", {"title": title, "timestamp": published,
-                                      "url": article["article_url"]})
+        if POSITIVE.search(title) and catalyst["status"] != "verified":
+            catalyst = {"status": "verified", "title": title,
+                        "source": article.get("source"),
+                        "url": article["article_url"],
+                        "published_at": published,
+                        "published_ct": iso_ct(published)}
+    row["catalyst"] = catalyst
+    row["news_health"] = {"status": news_status,
+                          "degraded": news_status in {"unavailable", "degraded"}}
     liquid = (row["minute_fresh"] and row["daily_volume_usd"] >= MIN_DOLLARS
               and row["minute_volume_usd"] >= MIN_MINUTE_DOLLARS)
     spread_ok = row["spread_pct"] is not None and row["spread_pct"] <= MAX_SPREAD
@@ -211,7 +399,7 @@ def classify(row, articles, now, second_chance=None):
         reason = "FRESH_QUOTE_UNAVAILABLE"
     elif row["spread_pct"] > MAX_SPREAD:
         reason = "WIDE_SPREAD"
-    elif "catalyst" in row:
+    elif catalyst["status"] == "verified":
         state, reason = "PRECURSOR", "MARKET_DISCOVERY_WATCH"
         row["score"] = min(60, 40 + int(gain))
     elif gain >= MOMENTUM_PRECURSOR_MIN_GAIN:
@@ -249,7 +437,98 @@ def classify(row, articles, now, second_chance=None):
                    if qualified and reference > 0 else
                    "No entry trigger until catalyst, price, liquidity and spread qualify")
         invalidation = f"Spread above {MAX_SPREAD:.1f}% or two-scan price hold fails"
+    # --- State machine + explanation (why / upgrade / invalidate) ---
+    if sc.get("status") == "invalidated":
+        alert_state = "INVALIDATED"
+    elif state == "SECOND CHANCE":
+        alert_state = "SECOND CHANCE"
+    elif gain >= DO_NOT_CHASE_GAIN or state == "EXTENDED / CHASE RISK":
+        # Retained past +30% and reclassified, never dropped; a live
+        # unverified-momentum alert (WIMI +51%) stays EARLY MOMENTUM.
+        alert_state = "EXTENDED"
+    elif state == "PRECURSOR" or (momentum and catalyst["status"] == "verified"):
+        alert_state = "CONFIRMED"
+    elif state == "UNVERIFIED MOMENTUM":
+        alert_state = "EARLY MOMENTUM"
+    else:
+        alert_state = "OBSERVE"
+    do_not_chase = gain >= DO_NOT_CHASE_GAIN
+    hist = history or {"price_change_1m_pct": None,
+                       "price_change_5m_pct": None,
+                       "acceleration_pct_per_min": None,
+                       "observations": 0,
+                       "latency": {"first_seen": now,
+                                   "first_seen_ct": iso_ct(now),
+                                   "first_qualified": None,
+                                   "first_qualified_ct": None,
+                                   "alert_created": None,
+                                   "alert_created_ct": None,
+                                   "phone_received": None,
+                                   "phone_received_ct": None}}
+    if state in ALERT_STATES:
+        hist = SignalHistory.mark_qualified(hist, now)
+    else:
+        hist.pop("_rec", None)
+    why = (f"+{gain:.1f}% vs prior close ${row['prev_close']:.4g} with "
+           f"${row['minute_volume_usd']:,} traded in the latest minute "
+           f"(${row['daily_volume_usd']:,} cumulative IEX dollar volume)")
+    if catalyst["status"] == "verified":
+        why += f"; verified catalyst: {catalyst['title']}"
+    elif catalyst["status"] == "news_unavailable":
+        why += "; catalyst unknown — news feed unavailable, not 'no news'"
+    elif catalyst["status"] == "none_verified":
+        why += "; no catalyst verified"
+    else:
+        why += "; catalyst not checked for this row"
+    if alert_state == "EXTENDED":
+        upgrade = ["No upgrade while extended; only a controlled "
+                   "15-25% pullback off the intraday high with volume "
+                   "holding becomes SECOND CHANCE"]
+        if do_not_chase:
+            upgrade = ["DO NOT CHASE past +100%; retained for "
+                       "second-chance tracking only"]
+    elif alert_state in {"EARLY MOMENTUM", "OBSERVE"}:
+        upgrade = [
+            "Volume continues for two consecutive scans",
+            f"Spread at or below {MAX_SPREAD:.1f}% on a fresh quote",
+            f"Price holds above ${row['price']:.4g}",
+            "Verified catalyst with source and publication time "
+            "upgrades EARLY MOMENTUM to CONFIRMED",
+        ]
+    elif alert_state == "SECOND CHANCE":
+        upgrade = ["Pullback low holds and price reclaims the "
+                   "pullback-zone high on expanding volume"]
+    elif alert_state == "INVALIDATED":
+        upgrade = ["None this session; pullback low broke, no re-alert"]
+    else:
+        upgrade = ["Liquidity and spread hold for two consecutive scans"]
+    invalidation_level = (
+        sc.get("pullback_low") if state == "SECOND CHANCE"
+        else row["prev_close"])
+    delivery_status = ("pending" if os.getenv("SCANNER_WEBHOOK_URL")
+                       else "not_configured")
     row.update(
+        alert_state=alert_state,
+        do_not_chase=do_not_chase,
+        trigger_reason=why,
+        why_detected=why,
+        upgrade_conditions=upgrade,
+        invalidation_level=invalidation_level,
+        price_change_1m_pct=hist["price_change_1m_pct"],
+        price_change_5m_pct=hist["price_change_5m_pct"],
+        acceleration_pct_per_min=hist["acceleration_pct_per_min"],
+        history_observations=hist["observations"],
+        latency=hist["latency"],
+        delivery={"status": delivery_status,
+                  "confirmed_at": None, "phone_received_at": None,
+                  "note": ("Discovery is not delivery; confirmed only "
+                           "by webhook success, phone receipt only "
+                           "by acknowledgment")},
+        data_health={"feed": "IEX", "sip": False,
+                     "coverage": COVERAGE_LABEL,
+                     "news_status": news_status,
+                     "quote_fresh": row.get("quote_fresh"),
+                     "quote_age_seconds": row.get("quote_age_seconds")},
         affordability={"budget": BUDGET, "whole_shares": shares,
                        "status": "AFFORDABLE" if shares else "UNAFFORDABLE"},
         entry_status=entry_status,
@@ -262,7 +541,59 @@ def classify(row, articles, now, second_chance=None):
         coverage=COVERAGE_LABEL,
         state=state, reason=reason, watch_only=True,
                alert_id=f'{datetime.fromtimestamp(now, CT).date()}:{row["ticker"]}')
+    row["alert_text"] = format_alert(row)
     return row
+
+
+def _fmt(value, suffix=""):
+    return "unavailable" if value is None else f"{value}{suffix}"
+
+
+def format_alert(row):
+    """Human alert explaining why, what upgrades, what invalidates."""
+    cat = row.get("catalyst") or {}
+    catalyst_line = {
+        "verified": f"{cat.get('title')} ({cat.get('source') or 'source unavailable'}, "
+                    f"{cat.get('published_ct') or 'time unavailable'})",
+        "none_verified": "None verified",
+        "news_unavailable": "Unknown — news feed unavailable (not 'no news')",
+        "risk_headline": f"Risk headline: {cat.get('title')}",
+    }.get(cat.get("status"), "Not checked")
+    stamp = datetime.fromtimestamp(row["timestamp"], CT)
+    lines = [
+        f"⚠️ {row['ticker']} — {row.get('alert_state', 'OBSERVE')}"
+        + (", UNVERIFIED" if cat.get("status") != "verified" else "")
+        + (" — DO NOT CHASE" if row.get("do_not_chase") else ""),
+        f"${row['price']:.4g} | +{row['day_change_pct']:.1f}% | "
+        f"{row.get('session', 'session unavailable')} | "
+        f"{stamp:%I:%M %p} CT ({row.get('timestamp_ct')})",
+        f"Why detected: {row.get('why_detected')}",
+        f"Catalyst: {catalyst_line}",
+        f"Prior close: ${row['prev_close']:.4g} "
+        f"(raw ${row.get('raw_prev_close', row['prev_close']):.4g}, "
+        f"corporate action: {(row.get('corporate_action') or {}).get('status')})",
+        f"Spread: {_fmt(row.get('spread_pct'), '%')} | "
+        f"RVOL: {_fmt(row.get('rvol'), 'x')} ({row.get('rvol_method')}) | "
+        f"1m volume: {row.get('minute_volume'):,.0f} | "
+        f"cumulative: {row.get('cumulative_volume'):,.0f}",
+        f"1m change: {_fmt(row.get('price_change_1m_pct'), '%')} | "
+        f"5m change: {_fmt(row.get('price_change_5m_pct'), '%')} | "
+        f"acceleration: {_fmt(row.get('acceleration_pct_per_min'), '%/min')}",
+        "Data: IEX confirmation; not consolidated SIP; "
+        f"news: {(row.get('news_health') or {}).get('status')}; "
+        f"quote age: {_fmt(row.get('quote_age_seconds'), 's')}",
+        f"Status: {row.get('entry_status')}",
+        "Upgrades if: " + "; ".join(row.get("upgrade_conditions") or []),
+        f"Invalidated below ${row.get('invalidation_level') or 0:.4g} "
+        "or if volume collapses / spread widens beyond "
+        f"{MAX_SPREAD:.1f}%.",
+        f"Delivery: {(row.get('delivery') or {}).get('status')} "
+        "(discovery is not delivery)",
+    ]
+    if row["price"] < 0.25:
+        lines.append("Risk: Sub-$0.25 security, extreme volatility, "
+                     "dilution and halt risk. Do not chase.")
+    return "\n".join(lines)
 
 
 async def fetch(client, key, path, **params):
@@ -274,7 +605,8 @@ async def fetch(client, key, path, **params):
     return data
 
 
-async def scan(client, key, now=None, provider=None, tracker=None):
+async def scan(client, key, now=None, provider=None, tracker=None,
+               history=None):
     now = now if now is not None else time.time()
     market_news_error = 0
     if provider and hasattr(provider, "market_news"):
@@ -291,10 +623,37 @@ async def scan(client, key, now=None, provider=None, tracker=None):
         raise ValueError("empty market snapshot")
     ranked = sorted((c for r in snapshots if (c := candidate(r, now))),
                     key=lambda c: c["minute_volume_usd"], reverse=True)
-    # Lookup headlines for potential early alerts first; retain extended movers for review.
-    eligible = [c for c in ranked if 2 <= c["day_change_pct"] < 30 and c["minute_fresh"]
+    # Corporate-action check for extreme gainers (WFF/ZNB): an
+    # unadjusted prior close after a reverse split fabricates a
+    # four-digit gain. Verified splits adjust prev_close; a failed
+    # lookup is labeled, never silently treated as verified.
+    extreme = [c for c in ranked if c["day_change_pct"] >= 100][:25]
+    if extreme and provider and hasattr(provider, "corporate_actions"):
+        try:
+            actions = await provider.corporate_actions(
+                client, [c["ticker"] for c in extreme], now)
+            ranked = [adjust_prev_close(c, actions.get(c["ticker"]))
+                      if c in extreme else c for c in ranked]
+            for c in ranked:
+                if c["ticker"] in {e["ticker"] for e in extreme} and \
+                        c["corporate_action"]["status"] == "not_checked":
+                    c["corporate_action"]["status"] = "checked_no_split_today"
+                    c["prev_close_verified"] = True
+        except Exception:
+            for c in extreme:
+                c["corporate_action"]["status"] = "lookup_unavailable"
+    elif extreme:
+        for c in extreme:
+            if c["corporate_action"]["status"] == "not_checked":
+                c["corporate_action"]["status"] = "lookup_unavailable"
+    ranked.sort(key=lambda c: c["minute_volume_usd"], reverse=True)
+    # Headlines for early alerts AND extended movers (JUNS catalyst
+    # must be checked, not skipped for being past +30%).
+    eligible = [c for c in ranked if c["day_change_pct"] >= 2 and c["minute_fresh"]
                 and c["daily_volume_usd"] >= MIN_DOLLARS and c["minute_volume_usd"] >= MIN_MINUTE_DOLLARS
                 and c["spread_pct"] is not None and c["spread_pct"] <= MAX_SPREAD]
+    eligible.sort(key=lambda c: (c["day_change_pct"] >= 30,
+                                 -c["minute_volume_usd"]))
     enriched = {}
     sem = asyncio.Semaphore(4)
     async def enrich(row):
@@ -308,11 +667,23 @@ async def scan(client, key, now=None, provider=None, tracker=None):
                 payload = await fetch(client, key, NEWS, ticker=row["ticker"], limit=12,
                                       order="desc", sort="published_utc")
                 enriched[row["ticker"]] = payload.get("results") or []
-    outcomes = await asyncio.gather(*(enrich(c) for c in eligible[:12]), return_exceptions=True)
+    checked = eligible[:12]
+    outcomes = await asyncio.gather(*(enrich(c) for c in checked),
+                                    return_exceptions=True)
+    news_failed = {c["ticker"] for c, o in zip(checked, outcomes)
+                   if isinstance(o, Exception)}
     tracker = tracker if tracker is not None else SECOND_CHANCE
-    classified = {c["ticker"]: classify(c, enriched.get(c["ticker"], []), now,
-                                        tracker.observe(c, now))
-                  for c in ranked}
+    history = history if history is not None else HISTORY
+    def news_status(ticker):
+        if ticker in news_failed:
+            return "unavailable"
+        if ticker in enriched:
+            return "degraded" if market_news_error else "ok"
+        return "degraded" if market_news_error else "not_checked"
+    classified = {c["ticker"]: classify(
+        c, enriched.get(c["ticker"], []), now, tracker.observe(c, now),
+        news_status=news_status(c["ticker"]),
+        history=history.observe(c, now)) for c in ranked}
     keep = {c["ticker"] for c in ranked[:60] + eligible[:12]}
     keep |= {t for t, r in classified.items() if r["state"] in ALERT_STATES}
     # Dec 18, 2026: JUNS/WFF/OMSW/TKLF vanished from /signals because
@@ -431,7 +802,24 @@ class AlpacaDiscovery:
         data = await self.get(client, "https://data.alpaca.markets/v1beta1/news",
                               symbols=ticker, limit=12, sort="desc")
         return [{"title": n.get("headline"), "article_url": n.get("url"),
+                 "source": n.get("source"),
                  "published_utc": n.get("created_at")} for n in data.get("news", [])]
+
+    async def corporate_actions(self, client, symbols, now):
+        """Splits effective today, keyed by symbol (WFF/ZNB fix)."""
+        today = datetime.fromtimestamp(now, CT).date().isoformat()
+        data = await self.get(
+            client, "https://data.alpaca.markets/v1beta1/corporate-actions",
+            symbols=",".join(symbols), types="reverse_split,forward_split",
+            start=today, end=today)
+        actions = {}
+        groups = data.get("corporate_actions") or {}
+        for kind, items in groups.items():
+            for item in items or []:
+                symbol = str(item.get("symbol") or "").upper()
+                if symbol and split_factor(item):
+                    actions[symbol] = dict(item, type=kind)
+        return actions
 
     async def market_news(self, client, now):
         """Cache the latest market-wide headlines before a ticker moves."""
@@ -443,6 +831,7 @@ class AlpacaDiscovery:
             if not cutoff <= published <= now + 120:
                 continue
             article = {"title": item.get("headline"), "article_url": item.get("url"),
+                       "source": item.get("source"),
                        "published_utc": item.get("created_at")}
             for raw in item.get("symbols", []) or []:
                 symbol = str(raw).upper().strip()

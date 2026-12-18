@@ -92,3 +92,35 @@ restart, or deploy. cursor_may_be_reset flags a cursor ahead of the current
 database. Webhook delivery state uses the same database and shares the Render
 Free ephemeral-storage limitation; exactly-once delivery is not guaranteed.
 
+
+## Alert explanation fields and state machine (Dec 18, 2026)
+
+Every row carries `alert_state` (OBSERVE / EARLY MOMENTUM / CONFIRMED /
+EXTENDED / SECOND CHANCE / INVALIDATED; legacy `state` unchanged for
+existing consumers), `timestamp_ct` + `session`
+(premarket/regular/after_hours/overnight/weekend_closed),
+split-adjusted `prev_close` with `raw_prev_close` and
+`corporate_action.status` (verified_split_adjusted /
+checked_no_split_today / lookup_unavailable / not_checked),
+`price_change_1m_pct` / `price_change_5m_pct` /
+`acceleration_pct_per_min` from session history, minute + cumulative
+volume, dollar volume, `rvol` labeled by `rvol_method` (cumulative vs
+prior-day volume; unavailable when prior volume is missing), spread
+with `quote_age_seconds`, `catalyst` {status: verified /
+none_verified / news_unavailable / not_checked / risk_headline,
+source, published_ct}, `news_health`, `why_detected`,
+`upgrade_conditions`, numeric `invalidation_level`, `latency`
+{first_seen, first_qualified, alert_created, phone_received}, and
+`delivery` status. `alert_text` renders the human version. Names past
++30% are retained and reclassified EXTENDED; past +100% they are
+DO NOT CHASE, never silently dropped. A news-feed failure shows as
+news_unavailable — never as "no news" — and never suppresses an
+unverified-momentum alert. Extreme gainers (>=+100%) get a
+corporate-action lookup so a reverse split (WFF/ZNB pattern) adjusts
+the prior close instead of fabricating a four-digit gain; a failed
+lookup is labeled lookup_unavailable. Discovery is not delivery:
+`delivery_confirmed_at` is set only by webhook success and
+`phone_received_at` only by POST /ack/{alert_id}. Regressions:
+tests/test_alert_explanation.py (GPUS, JUNS, WFF, ZNB) plus the WIMI
+replay in tests/test_momentum_second_chance.py. A replay pass is not
+live proof.

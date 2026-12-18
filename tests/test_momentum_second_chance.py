@@ -74,7 +74,9 @@ class WimiRegressionTests(unittest.TestCase):
         self.assertIn(wimi["state"], ALERTABLE)
         self.assertEqual(wimi["alert_label"],
                          "UNVERIFIED MOMENTUM — EXTREME RISK")
-        self.assertNotIn("catalyst", wimi)
+        self.assertEqual(wimi["catalyst"]["status"], "none_verified")
+        self.assertEqual(wimi["alert_state"], "EARLY MOMENTUM")
+        self.assertEqual(wimi["session"], "premarket")
         self.assertEqual(wimi["alert_type"], "early_momentum")
         self.assertAlmostEqual(wimi["price"], .603)
         self.assertAlmostEqual(wimi["day_change_pct"], 51.1, places=1)
