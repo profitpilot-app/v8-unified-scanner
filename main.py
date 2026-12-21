@@ -13,6 +13,7 @@ from alert_journal import AlertJournal
 from audit import AlertAudit
 from discovery import (COVERAGE_LABEL, COVERAGE_NOTE, AlpacaDiscovery, MAX_AGE,
                        ProviderPreflightError, rank_rows, scan, session)
+from edgar import enumerate_filings
 from scanner import ALERTABLE, UnifiedScannerV9
 
 
@@ -250,7 +251,7 @@ def config():
                          "why_detected", "upgrade_conditions",
                          "invalidation_level", "latency", "delivery",
                          "alert_text"],
-        "account_budget_context": float(env_value("SCANNER_ACCOUNT_BUDGET", "20.52")),
+        "account_budget_context": float(env_value("SCANNER_ACCOUNT_BUDGET", "59")),
         "trade_execution": False,
     }
 
@@ -275,6 +276,19 @@ def signals():
 def signal(ticker: str):
     return next((row for row in signals() if row["ticker"] == ticker.upper()),
                 {"ticker": ticker.upper(), "state": "UNKNOWN"})
+
+
+@app.get("/filings")
+async def filings(window_minutes: int = Query(15, ge=1, le=720)):
+    """Exhaustive EDGAR 8-K/6-K enumeration for the window (Dec 21).
+
+    complete=False means a page cap/fetch gap stopped enumeration;
+    the gap is labeled, completeness never implied.
+    """
+    now = time.time()
+    async with httpx.AsyncClient(timeout=20, trust_env=False) as client:
+        return await enumerate_filings(
+            client, now - window_minutes * 60, now)
 
 
 @app.get("/alerts")

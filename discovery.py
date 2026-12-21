@@ -20,6 +20,10 @@ MAX_SPREAD = 5
 MOMENTUM_MIN_GAIN = 15.0
 MOMENTUM_MIN_MINUTE_DOLLARS = 250_000
 MOMENTUM_PRECURSOR_MIN_GAIN = 15.0
+# Dec 21 AMOD regression: first seen +90% was a late entry, not early
+# momentum. Unverified momentum alerts only under +60% (WIMI +51.1%
+# still alerts); above that EXTENDED / second-chance tracking only.
+MOMENTUM_MAX_GAIN = 60.0
 DO_NOT_CHASE_GAIN = 100.0
 SECOND_CHANCE_MIN_PULLBACK = 15.0
 SECOND_CHANCE_MAX_PULLBACK = 25.0
@@ -27,7 +31,12 @@ ALERT_STATES = {"PRECURSOR", "UNVERIFIED MOMENTUM", "SECOND CHANCE"}
 LOOKBACK = 24 * 3600
 COVERAGE_LABEL = "Market-wide discovery · IEX-only real-time confirmation · not consolidated SIP coverage."
 COVERAGE_NOTE = "No IEX signal does not mean nothing moved across the entire market."
-BUDGET = float(os.getenv("SCANNER_ACCOUNT_BUDGET", "20.52"))
+# Dec 21, 2026: Daniel's cash after BOLD exit ~$59 (was stale $20.52).
+# Env still overrides; affordability ranks sub-$5 first (MLYS $13.75 =
+# 4 shares was correctly "not worth it").
+BUDGET = float(os.getenv("SCANNER_ACCOUNT_BUDGET", "59"))
+AFFORDABLE_MAX_PRICE = 5.0
+LOW_SHARE_COUNT = 10  # fewer whole shares than this = not worth tying up cash
 POSITIVE = re.compile(r"\b(acquir(?:e|es|ing)|acquisition|merger|earnings|financial results|"
                       r"contract|supply agreement|fda approval|phase [23]|raises guidance|"
                       r"definitive agreement|licens(?:e|ing) agreement|patent(?: issued| granted)?|"
@@ -126,6 +135,99 @@ def adjust_prev_close(row, action):
     return row
 
 
+# --- Corporate-action trap check IN ENGINE (Dec 21, 2026) ---
+# BOLD +158% was $2.25 special-dividend ex-date math + 1-for-30 split
+# next day; CDT 1-for-80 split effective Dec 21; FLD 1-for-25 Dec 23.
+# A split already effective today with an adjusted prev close (WFF) is
+# verified, not a trap. Dividend ex-date, merger/ticker/CUSIP change,
+# or a split effective in the next 3 calendar days IS a trap: the %
+# gain is adjusted math, never clean momentum.
+CORP_TRAP_WINDOW_DAYS = 3
+_DIVIDEND_TYPES = ("cash_dividend", "special_dividend", "dividend",
+                   "stock_dividend")
+_MERGER_TYPES = ("merger", "name_change", "ticker_change",
+                 "cusip_change", "symbol_change", "acquisition")
+
+
+def _action_date(action):
+    raw = (action.get("ex_date") or action.get("effective_date")
+           or action.get("payable_date") or action.get("date"))
+    try:
+        return datetime.fromisoformat(str(raw)[:10]).date()
+    except (TypeError, ValueError):
+        return None
+
+
+def assess_corporate_actions(row, actions, now):
+    """Check dividend/split/merger actions; adjust prev close; label trap.
+
+    `actions` is a dict or list of provider action dicts. Returns a new
+    row with corporate_action detail and corporate_action_trap bool.
+    """
+    if isinstance(actions, dict):
+        actions = [actions]
+    actions = [a for a in (actions or []) if isinstance(a, dict)]
+    if not actions:
+        return row
+    row = dict(row)
+    today = datetime.fromtimestamp(now, CT).date()
+    raw = row.get("raw_prev_close") or row.get("prev_close")
+    adjusted, trap_reasons, details = raw, [], []
+    for action in actions:
+        kind = str(action.get("type") or "").lower()
+        when = _action_date(action)
+        days = (when - today).days if when else None
+        in_window = days is not None and 0 <= days <= CORP_TRAP_WINDOW_DAYS
+        detail = {"type": kind or "unknown",
+                  "ex_date": when.isoformat() if when else None,
+                  "days_until": days}
+        if any(t in kind for t in _DIVIDEND_TYPES):
+            cash = num(action.get("cash_amount") or action.get("amount")
+                       or action.get("rate"))
+            detail["cash_amount"] = cash or None
+            if days == 0 and cash > 0 and raw and raw > cash:
+                # Ex-date today: exchanges adjust prev close down by
+                # the dividend; unadjusted gain is fabricated.
+                adjusted = raw - cash
+                trap_reasons.append(
+                    f"${cash:g} dividend ex-date today; gain is "
+                    "dividend-adjusted math")
+            elif in_window:
+                trap_reasons.append("dividend ex-date within "
+                                    f"{CORP_TRAP_WINDOW_DAYS} days")
+        elif "split" in kind:
+            factor = split_factor(action)
+            detail["price_factor"] = factor
+            if days == 0 and factor and raw:
+                adjusted = raw * factor  # already trading adjusted
+            elif in_window:
+                trap_reasons.append(
+                    f"split effective {when} (not yet adjusted)")
+        elif any(t in kind for t in _MERGER_TYPES):
+            if in_window or days is None:
+                trap_reasons.append(f"{kind} effective {when or 'soon'}")
+        details.append(detail)
+    if adjusted and adjusted != row.get("prev_close"):
+        row["prev_close"] = adjusted
+        row["day_change_pct"] = round(
+            (row["price"] / adjusted - 1) * 100, 6)
+    trap = bool(trap_reasons)
+    row["corporate_action"] = {
+        "status": ("corporate_action_trap" if trap
+                   else "verified_split_adjusted"
+                   if adjusted != raw else "checked_action_no_trap"),
+        "actions": details,
+        "trap_reasons": trap_reasons,
+        "label": "CORPORATE ACTION — DO NOT CHASE" if trap else None,
+        "raw_prev_close": raw,
+        "adjusted_prev_close": adjusted,
+    }
+    row["corporate_action_trap"] = trap
+    if trap:
+        row["prev_close_verified"] = True
+    return row
+
+
 def candidate(snapshot, now):
     row = snapshot
     input_action = row.get("corporate_action")
@@ -190,8 +292,17 @@ def candidate(snapshot, now):
     }
     # A split supplied with the snapshot (or fetched in scan()) fixes
     # the WFF/ZNB unadjusted-prev-close distortion before classify().
-    row = adjust_prev_close(row, input_action)
-    return row if row["day_change_pct"] >= 2 else None
+    # Full dividend/split/merger assessment runs here too so a trap
+    # supplied with the snapshot is labeled before any alert.
+    if input_action:
+        row = assess_corporate_actions(row, input_action, now)
+    # Keep very active names even if the raw gain is negative: BOLD's
+    # unadjusted prev close made it look down while the board showed
+    # +158% dividend-adjusted. scan() corporate-checks these.
+    if (row["day_change_pct"] >= 2 or row.get("corporate_action_trap")
+            or row["minute_volume_usd"] >= MOMENTUM_MIN_MINUTE_DOLLARS):
+        return row
+    return None
 
 
 class SecondChanceTracker:
@@ -333,6 +444,29 @@ class SignalHistory:
 HISTORY = SignalHistory()
 
 
+def affordability(price, shares=None):
+    """Rank for Daniel's ~$59 cash: sub-$5 first, low share count last.
+
+    MLYS regression: $13.75 = 4 shares, a +10% day is ~$5.50 — labeled
+    LOW_SHARE_COUNT_NOT_WORTH_IT, ranked below affordable names.
+    """
+    if shares is None:
+        shares = int(BUDGET // price) if price > 0 and BUDGET > 0 else 0
+    if shares <= 0:
+        status, rank = "UNAFFORDABLE", 3
+    elif shares < LOW_SHARE_COUNT:
+        status, rank = "LOW_SHARE_COUNT_NOT_WORTH_IT", 2
+    elif price <= AFFORDABLE_MAX_PRICE:
+        status, rank = "AFFORDABLE_SUB5", 0
+    else:
+        status, rank = "AFFORDABLE", 1
+    return {"budget": BUDGET, "whole_shares": shares, "status": status,
+            "rank": rank,
+            "line": (f"{shares} shares max on ${BUDGET:g} cash"
+                     + (" — not worth tying up cash" if rank == 2 else
+                        " — unaffordable" if rank == 3 else ""))}
+
+
 def classify(row, articles, now, second_chance=None,
              news_status="not_checked", history=None):
     row = dict(row)
@@ -341,6 +475,7 @@ def classify(row, articles, now, second_chance=None,
     # News-feed failure is displayed, never read as "no news", and it
     # never suppresses an unverified-momentum alert.
     catalyst = {"status": ("news_unavailable" if news_status == "unavailable"
+                           else "news_degraded" if news_status == "degraded"
                            else "not_checked" if news_status == "not_checked"
                            else "none_verified"),
                 "title": None, "source": None, "url": None,
@@ -372,12 +507,25 @@ def classify(row, articles, now, second_chance=None,
                           "degraded": news_status in {"unavailable", "degraded"}}
     liquid = (row["minute_fresh"] and row["daily_volume_usd"] >= MIN_DOLLARS
               and row["minute_volume_usd"] >= MIN_MINUTE_DOLLARS)
-    spread_ok = row["spread_pct"] is not None and row["spread_pct"] <= MAX_SPREAD
+    # Stale quote = Watch only, never qualified (Dec 21: live signals
+    # carried quote_age ~231,881s with spread null). Spread null is
+    # "unavailable", never 0.
+    quote_fresh = bool(row.get("quote_fresh"))
+    spread_ok = (quote_fresh and row["spread_pct"] is not None
+                 and row["spread_pct"] <= MAX_SPREAD)
+    row["spread_status"] = ("unavailable_stale_quote" if not quote_fresh
+                            else "unavailable" if row["spread_pct"] is None
+                            else "wide" if row["spread_pct"] > MAX_SPREAD
+                            else "ok")
     sc = second_chance or {}
+    trap = bool(row.get("corporate_action_trap"))
     # Price/volume acceleration alone; no catalyst required (WIMI rule).
-    momentum = (gain >= MOMENTUM_MIN_GAIN and liquid and spread_ok
+    momentum = (MOMENTUM_MIN_GAIN <= gain < MOMENTUM_MAX_GAIN and liquid and spread_ok
+                and not trap
                 and row["minute_volume_usd"] >= MOMENTUM_MIN_MINUTE_DOLLARS)
-    if gain >= 500:
+    if trap:
+        state, reason = "EXTENDED / CHASE RISK", "CORPORATE_ACTION_DO_NOT_CHASE"
+    elif gain >= 500:
         state, reason = "EXTENDED / CHASE RISK", "VERIFY_PRIOR_CLOSE_AND_CORPORATE_ACTION"
     elif gain >= DO_NOT_CHASE_GAIN:
         state, reason = "EXTENDED / CHASE RISK", "DO_NOT_CHASE_EXTREME_VOLATILITY"
@@ -412,8 +560,10 @@ def classify(row, articles, now, second_chance=None,
         "SECOND CHANCE": "SECOND CHANCE — PULLBACK ALERT",
     }
     alert_label = labels.get(state, state)
-    if reason in {"DO_NOT_CHASE_EXTREME_VOLATILITY",
-                  "VERIFY_PRIOR_CLOSE_AND_CORPORATE_ACTION"}:
+    if reason == "CORPORATE_ACTION_DO_NOT_CHASE":
+        alert_label = "CORPORATE ACTION — DO NOT CHASE"
+    elif reason in {"DO_NOT_CHASE_EXTREME_VOLATILITY",
+                    "VERIFY_PRIOR_CLOSE_AND_CORPORATE_ACTION"}:
         alert_label = "DO NOT CHASE — EXTREME VOLATILITY"
     reference = row.get("ask") or row.get("price") or 0
     shares = int(BUDGET // reference) if reference > 0 and BUDGET > 0 else 0
@@ -452,7 +602,7 @@ def classify(row, articles, now, second_chance=None,
         alert_state = "EARLY MOMENTUM"
     else:
         alert_state = "OBSERVE"
-    do_not_chase = gain >= DO_NOT_CHASE_GAIN
+    do_not_chase = gain >= DO_NOT_CHASE_GAIN or trap
     hist = history or {"price_change_1m_pct": None,
                        "price_change_5m_pct": None,
                        "acceleration_pct_per_min": None,
@@ -476,6 +626,8 @@ def classify(row, articles, now, second_chance=None,
         why += f"; verified catalyst: {catalyst['title']}"
     elif catalyst["status"] == "news_unavailable":
         why += "; catalyst unknown — news feed unavailable, not 'no news'"
+    elif catalyst["status"] == "news_degraded":
+        why += "; catalyst unverified — news feed degraded (news_degraded), not checked-empty"
     elif catalyst["status"] == "none_verified":
         why += "; no catalyst verified"
     else:
@@ -529,8 +681,7 @@ def classify(row, articles, now, second_chance=None,
                      "news_status": news_status,
                      "quote_fresh": row.get("quote_fresh"),
                      "quote_age_seconds": row.get("quote_age_seconds")},
-        affordability={"budget": BUDGET, "whole_shares": shares,
-                       "status": "AFFORDABLE" if shares else "UNAFFORDABLE"},
+        affordability=affordability(row["price"], shares),
         entry_status=entry_status,
         confirmation_trigger=trigger,
         invalidation=invalidation,
@@ -556,6 +707,7 @@ def format_alert(row):
         "verified": f"{cat.get('title')} ({cat.get('source') or 'source unavailable'}, "
                     f"{cat.get('published_ct') or 'time unavailable'})",
         "none_verified": "None verified",
+        "news_degraded": "Unverified — news feed degraded (news_degraded, not checked-empty)",
         "news_unavailable": "Unknown — news feed unavailable (not 'no news')",
         "risk_headline": f"Risk headline: {cat.get('title')}",
     }.get(cat.get("status"), "Not checked")
@@ -572,7 +724,8 @@ def format_alert(row):
         f"Prior close: ${row['prev_close']:.4g} "
         f"(raw ${row.get('raw_prev_close', row['prev_close']):.4g}, "
         f"corporate action: {(row.get('corporate_action') or {}).get('status')})",
-        f"Spread: {_fmt(row.get('spread_pct'), '%')} | "
+        f"Spread: {_fmt(row.get('spread_pct'), '%')} "
+        f"({row.get('spread_status', 'unknown')}) | "
         f"RVOL: {_fmt(row.get('rvol'), 'x')} ({row.get('rvol_method')}) | "
         f"1m volume: {row.get('minute_volume'):,.0f} | "
         f"cumulative: {row.get('cumulative_volume'):,.0f}",
@@ -590,6 +743,13 @@ def format_alert(row):
         f"Delivery: {(row.get('delivery') or {}).get('status')} "
         "(discovery is not delivery)",
     ]
+    corp = row.get("corporate_action") or {}
+    if corp.get("trap_reasons"):
+        lines.append("CORPORATE ACTION — DO NOT CHASE: "
+                     + "; ".join(corp["trap_reasons"]))
+    aff = row.get("affordability") or {}
+    if aff.get("line"):
+        lines.append(f"Affordability: {aff['line']} ({aff.get('status')})")
     if row["price"] < 0.25:
         lines.append("Risk: Sub-$0.25 security, extreme volatility, "
                      "dilution and halt risk. Do not chase.")
@@ -623,25 +783,31 @@ async def scan(client, key, now=None, provider=None, tracker=None,
         raise ValueError("empty market snapshot")
     ranked = sorted((c for r in snapshots if (c := candidate(r, now))),
                     key=lambda c: c["minute_volume_usd"], reverse=True)
-    # Corporate-action check for extreme gainers (WFF/ZNB): an
-    # unadjusted prior close after a reverse split fabricates a
-    # four-digit gain. Verified splits adjust prev_close; a failed
+    # Corporate-action check IN ENGINE before alert (Dec 21, 2026):
+    # every >=15% gainer and every very active name (BOLD looked down
+    # on raw prev close), not just >=100%. Dividend ex-date, split
+    # today/tomorrow, merger/ticker/CUSIP change -> trap label.
+    # Verified split today adjusts prev_close (WFF/ZNB); a failed
     # lookup is labeled, never silently treated as verified.
-    extreme = [c for c in ranked if c["day_change_pct"] >= 100][:25]
+    extreme = [c for c in ranked
+               if c["day_change_pct"] >= MOMENTUM_MIN_GAIN
+               or c["minute_volume_usd"] >= MOMENTUM_MIN_MINUTE_DOLLARS][:50]
     if extreme and provider and hasattr(provider, "corporate_actions"):
         try:
             actions = await provider.corporate_actions(
                 client, [c["ticker"] for c in extreme], now)
-            ranked = [adjust_prev_close(c, actions.get(c["ticker"]))
-                      if c in extreme else c for c in ranked]
+            checked = {e["ticker"] for e in extreme}
+            ranked = [assess_corporate_actions(c, actions.get(c["ticker"]), now)
+                      if c["ticker"] in checked else c for c in ranked]
             for c in ranked:
-                if c["ticker"] in {e["ticker"] for e in extreme} and \
+                if c["ticker"] in checked and \
                         c["corporate_action"]["status"] == "not_checked":
-                    c["corporate_action"]["status"] = "checked_no_split_today"
+                    c["corporate_action"]["status"] = "checked_no_action_window"
                     c["prev_close_verified"] = True
         except Exception:
             for c in extreme:
-                c["corporate_action"]["status"] = "lookup_unavailable"
+                if c["corporate_action"]["status"] == "not_checked":
+                    c["corporate_action"]["status"] = "lookup_unavailable"
     elif extreme:
         for c in extreme:
             if c["corporate_action"]["status"] == "not_checked":
@@ -701,10 +867,22 @@ async def scan(client, key, now=None, provider=None, tracker=None,
 
 
 def rank_rows(discoveries, now, alertable):
+    """Affordable sub-$5 first; unaffordable/low-share separate last.
+
+    Within an affordability tier, alertable states and score lead.
+    Corporate-action traps never rank as entries.
+    """
     rows = {rec["ticker"]: dict(rec, sources=["market_discovery"],
                                 alert_id=f'{datetime.fromtimestamp(now, CT).date()}:{rec["ticker"]}')
             for rec in discoveries}
-    return sorted(rows.values(), key=lambda row: (row["state"] in alertable, row.get("score", 0)), reverse=True)
+    def key(row):
+        aff = row.get("affordability") or affordability(row.get("price") or 0)
+        return (bool(row.get("corporate_action_trap")),
+                aff.get("rank", 3),
+                row["state"] not in alertable,
+                -row.get("score", 0),
+                -row.get("minute_volume_usd", 0))
+    return sorted(rows.values(), key=key)
 
 
 def iso_epoch(value):
@@ -806,19 +984,31 @@ class AlpacaDiscovery:
                  "published_utc": n.get("created_at")} for n in data.get("news", [])]
 
     async def corporate_actions(self, client, symbols, now):
-        """Splits effective today, keyed by symbol (WFF/ZNB fix)."""
-        today = datetime.fromtimestamp(now, CT).date().isoformat()
+        """Dividend/split/merger actions today..+3d, list per symbol.
+
+        Dec 21, 2026: BOLD dividend ex-date + split tomorrow and FLD
+        split in 2 days must be visible before any alert, so the
+        window and types go beyond splits-today. Unknown type names
+        from the provider are kept; assess_* decides trap vs verified.
+        """
+        from datetime import timedelta
+        today = datetime.fromtimestamp(now, CT).date()
         data = await self.get(
             client, "https://data.alpaca.markets/v1beta1/corporate-actions",
-            symbols=",".join(symbols), types="reverse_split,forward_split",
-            start=today, end=today)
+            symbols=",".join(symbols),
+            types=("reverse_split,forward_split,cash_dividend,"
+                   "special_dividend,stock_dividend,merger,"
+                   "name_change,ticker_change"),
+            start=today.isoformat(),
+            end=(today + timedelta(days=CORP_TRAP_WINDOW_DAYS)).isoformat())
         actions = {}
         groups = data.get("corporate_actions") or {}
         for kind, items in groups.items():
             for item in items or []:
                 symbol = str(item.get("symbol") or "").upper()
-                if symbol and split_factor(item):
-                    actions[symbol] = dict(item, type=kind)
+                if symbol:
+                    actions.setdefault(symbol, []).append(
+                        dict(item, type=kind))
         return actions
 
     async def market_news(self, client, now):

@@ -72,7 +72,7 @@ SCANNER_WEBHOOK_URL is configured, the backend sends each qualified alert with
 three short delivery retries, then repeats it every five minutes up to three
 escalations until the alert ID is acknowledged at POST /ack/{alert_id}. Every
 payload includes price, move, catalyst, spread, confirmation trigger,
-invalidation and affordability. SCANNER_ACCOUNT_BUDGET defaults to $20.52 and
+invalidation and affordability. SCANNER_ACCOUNT_BUDGET defaults to $59 and
 labels affordability without ever hiding a higher-priced quality signal. No
 brokerage order routes.
 
@@ -124,3 +124,23 @@ lookup is labeled lookup_unavailable. Discovery is not delivery:
 tests/test_alert_explanation.py (GPUS, JUNS, WFF, ZNB) plus the WIMI
 replay in tests/test_momentum_second_chance.py. A replay pass is not
 live proof.
+
+## Dec 21, 2026 upgrade (BOLD/CDT/FLD/MLYS regressions)
+
+- Corporate-action check in engine before alert: dividend ex-date,
+  split today/tomorrow (+3d window), merger/ticker/CUSIP change.
+  Trap = `CORPORATE ACTION — DO NOT CHASE`, never an alert state.
+  Split already effective today adjusts prev close (WFF verified).
+- Affordability: budget default $59 (`SCANNER_ACCOUNT_BUDGET`
+  overrides), sub-$5 ranked first, low share count (<10, e.g. MLYS
+  $13.75 = 4 shares) and unaffordable ranked last with share count.
+- Unverified momentum capped under +60% (AMOD first seen +90% is
+  EXTENDED, WIMI +51.1% still alerts).
+- Stale quote = Watch only, spread null labeled unavailable.
+  Degraded news labeled `news_degraded`, never checked-empty.
+- `GET /filings?window_minutes=15`: exhaustive EDGAR 8-K/6-K
+  enumeration (getcurrent pages, ~5 req/s), `complete=false` with
+  labeled gaps when capped/failed. Dec 21 6:33-6:48 AM CT window:
+  7 filings (4x 8-K, 3x 6-K incl. KNOP 6:35:55 AM CT).
+- Alerts only. IEX-only, not SIP. Delivery not_configured until
+  webhook + phone ack proven.
