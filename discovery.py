@@ -996,9 +996,12 @@ class AlpacaDiscovery:
         data = await self.get(
             client, "https://data.alpaca.markets/v1beta1/corporate-actions",
             symbols=",".join(symbols),
-            types=("reverse_split,forward_split,cash_dividend,"
-                   "special_dividend,stock_dividend,merger,"
-                   "name_change,ticker_change"),
+            # Only Alpaca-supported type names; an invalid type
+            # 400s the whole lookup (live lookup_unavailable Dec 21).
+            types=("reverse_split,forward_split,unit_split,"
+                   "cash_dividend,stock_dividend,spin_off,"
+                   "cash_merger,stock_merger,stock_and_cash_merger,"
+                   "name_change,reorganization"),
             start=today.isoformat(),
             end=(today + timedelta(days=CORP_TRAP_WINDOW_DAYS)).isoformat())
         actions = {}
